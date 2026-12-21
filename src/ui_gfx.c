@@ -830,7 +830,8 @@ static void load_default_fonts(void)
         if (!load_font_slot(UI_FONT_REGULAR, "Pretendard-Regular.otf") &&
             !load_font_slot(UI_FONT_REGULAR, "WantedSans-Regular.ttf"))
             load_font_slot(UI_FONT_REGULAR, "TeXGyreHeros-Regular.otf");
-        if (!load_font_slot(UI_FONT_SEMIBOLD, "Pretendard-Bold.otf") &&
+        if (!load_font_slot(UI_FONT_SEMIBOLD, "Pretendard-SemiBold.otf") &&
+            !load_font_slot(UI_FONT_SEMIBOLD, "Pretendard-Bold.otf") &&
             !load_font_slot(UI_FONT_SEMIBOLD, "WantedSans-SemiBold.ttf") &&
             !load_font_slot(UI_FONT_SEMIBOLD, "TeXGyreHeros-Bold.otf")) {
             if (g_fonts[UI_FONT_REGULAR].loaded)
