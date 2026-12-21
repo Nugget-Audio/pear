@@ -26,8 +26,8 @@
 #include <pthread.h>
 
 #define SHARED_CONF_PATH "/mnt/sdcard/.system/configapp/settings.conf"
-#define MEUI_CONF_PATH   "/mnt/sdcard/.meui/meui.conf"
-#define RESUME_CONF_PATH "/mnt/sdcard/.meui/resume.conf"
+#define MEUI_CONF_PATH   "/mnt/sdcard/.pear/pear.conf"
+#define RESUME_CONF_PATH "/mnt/sdcard/.pear/resume.conf"
 #define SAFE_VOL_LIMIT   60  /* 60 dB real in-ear safe threshold */
 
 enum screen_id {
@@ -1046,6 +1046,9 @@ static void load_prefs(void)
                 else if (strcmp(k, "screen_off_media_keys") == 0) g_screen_off_media_keys = (v != 0) ? 1 : 0;
                 else if (strcmp(k, "safe_vol") == 0) g_safe_vol_enabled = v ? 1 : 0;
                 else if (strcmp(k, "wp_album_art") == 0) g_wp_album_art = v ? 1 : 0;
+                else if (strcmp(k, "lang") == 0 && v >= 0 && v <= 1) g_lang = v;
+                else if (strcmp(k, "brightness") == 0 && v >= 5 && v <= 100) g_brightness = v;
+                else if (strcmp(k, "eq_preset") == 0 && v >= 0 && v < PEAR_EQ_COUNT) g_eq_preset = v;
             }
         }
         fclose(f);
@@ -1056,12 +1059,14 @@ static void load_prefs(void)
 
 static void save_meui_prefs(void)
 {
-    mkdir("/mnt/sdcard/.meui", 0777);
+    mkdir("/mnt/sdcard/.pear", 0777);
     FILE *f = fopen(MEUI_CONF_PATH, "w");
     if (!f) return;
-    fprintf(f, "vol_step=%d\nseek_sec=%d\nuse_ipod_db=%d\nscreen_timeout=%d\nsafe_vol=%d\nwp_album_art=%d\nhold_mode=%d\nscreen_off_media_keys=%d\n",
-            g_vol_step, g_seek_sec, g_use_ipod_db, g_screen_timeout_sec, g_safe_vol_enabled, g_wp_album_art, g_hold_enabled, g_screen_off_media_keys);
+    fprintf(f, "vol_step=%d\nseek_sec=%d\nuse_ipod_db=%d\nscreen_timeout=%d\nsafe_vol=%d\nwp_album_art=%d\nhold_mode=%d\nscreen_off_media_keys=%d\nlang=%d\nbrightness=%d\neq_preset=%d\n",
+            g_vol_step, g_seek_sec, g_use_ipod_db, g_screen_timeout_sec, g_safe_vol_enabled, g_wp_album_art, g_hold_enabled, g_screen_off_media_keys,
+            g_lang, g_brightness, g_eq_preset);
     fclose(f);
+    sync();
 }
 
 static void save_resume_state(void)
@@ -1070,7 +1075,7 @@ static void save_resume_state(void)
     player_get_status(&st);
     if (!st.has_track || st.track_idx < 0 || st.track_idx >= g_db.track_count)
         return;
-    mkdir("/mnt/sdcard/.meui", 0777);
+    mkdir("/mnt/sdcard/.pear", 0777);
     FILE *f = fopen(RESUME_CONF_PATH, "w");
     if (!f) return;
     fprintf(f, "fs_path=%s\npos_ms=%u\nvol_pct=%d\n",
