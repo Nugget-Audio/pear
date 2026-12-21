@@ -273,7 +273,7 @@ static bool has_audio_ext(const char *name)
     const char *dot = strrchr(name, '.');
     if (!dot) return false;
     static const char *const exts[] = {
-        ".mp3", ".m4a", ".m4b", ".aac", ".mp4", ".flac",
+        ".mp3", ".m4a", ".m4b", ".aac", ".flac",
         ".wav", ".aiff", ".aif", ".wma", ".opus", ".ogg",
         NULL
     };

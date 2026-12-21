@@ -2137,24 +2137,61 @@ void gfx_draw_battery_icon_mono(int x, int y, int pct, bool charging, uint32_t c
     }
 }
 
+static uint64_t g_sb_last_touch_ms = 0;
+
+bool gfx_scrollbar_anim_active(void)
+{
+    if (!y1_wheel_pads_available() || !y1_wheel_pads_is_enabled())
+        return false;
+    if (y1_wheel_pads_is_touched()) {
+        g_sb_last_touch_ms = gfx_mnow_ms();
+        return false;
+    }
+    if (g_sb_last_touch_ms == 0) return false;
+    uint64_t dt = gfx_mnow_ms() - g_sb_last_touch_ms;
+    return (dt >= 3000ULL && dt < 3450ULL);
+}
+
 void gfx_draw_scrollbar(int x, int y, int h, float scroll_pos, int visible_items, int total_items)
 {
     if (total_items <= visible_items || h < 20) return;
-    if (y1_wheel_pads_available() && y1_wheel_pads_is_enabled() && !y1_wheel_pads_is_touched())
-        return;
-    /* Translucent darker capsule (0.5 opacity) with white border (0.6 opacity) */
+    float vis_a = 1.0f;
+    if (y1_wheel_pads_available() && y1_wheel_pads_is_enabled()) {
+        uint64_t now = gfx_mnow_ms();
+        if (y1_wheel_pads_is_touched()) {
+            g_sb_last_touch_ms = now;
+            vis_a = 1.0f;
+        } else if (g_sb_last_touch_ms == 0) {
+            return;
+        } else {
+            uint64_t dt = (now >= g_sb_last_touch_ms) ? (now - g_sb_last_touch_ms) : 0;
+            if (dt < 3000ULL) {
+                vis_a = 1.0f;
+            } else if (dt < 3400ULL) {
+                vis_a = 1.0f - (float)(dt - 3000ULL) / 400.0f;
+            } else {
+                return;
+            }
+        }
+    }
+    /* 6px translucent darker capsule (0.5 opacity) with white border (0.6 opacity) */
     int track_w = 6;
+    int draw_x = (x + track_w > UI_W - 2) ? (UI_W - track_w - 2) : x;
     float ratio = (float)visible_items / (float)total_items;
     int thumb_h = (int)(h * ratio);
-    if (thumb_h < 22) thumb_h = 22;
+    if (thumb_h < 28) thumb_h = 28;
     if (thumb_h > h) thumb_h = h;
     float max_scroll = (float)(total_items - visible_items);
     float frac = max_scroll > 0.0f ? (scroll_pos / max_scroll) : 0.0f;
     if (frac < 0.0f) frac = 0.0f;
     if (frac > 1.0f) frac = 1.0f;
     int thumb_y = y + (int)((h - thumb_h) * frac);
-    gfx_fill_round_rect(x, thumb_y, track_w, thumb_h, 3, 0x80242628U);
-    gfx_stroke_round_rect(x, thumb_y, track_w, thumb_h, 3, 1, 0x99FFFFFFU);
+    uint32_t fill_a = (uint32_t)roundf(128.0f * vis_a);
+    uint32_t bord_a = (uint32_t)roundf(153.0f * vis_a);
+    if (fill_a > 0)
+        gfx_fill_round_rect(draw_x, thumb_y, track_w, thumb_h, 3, (fill_a << 24) | 0x00242628U);
+    if (bord_a > 0)
+        gfx_stroke_round_rect(draw_x, thumb_y, track_w, thumb_h, 3, 1, (bord_a << 24) | 0x00FFFFFFU);
 }
 
 void gfx_blit_rgb565_squircle_pan(int x, int y, int dst_w, int dst_h, int r,

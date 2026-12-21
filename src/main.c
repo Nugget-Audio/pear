@@ -2132,6 +2132,7 @@ static void render_media_slideshow_pane(int mode, int rx, int rw, uint8_t alpha)
         }
         gfx_draw_ipod_pane_shadow(rx);
     } else if (alpha >= 128) {
+        gfx_draw_ipod_pane(rx);
         if (mode == 0) {
             gfx_draw_bitmap("note_pane", rx + (rw - 147) / 2, 68);
             char cnt[48];
@@ -2316,7 +2317,10 @@ static void render_home(const struct player_status *st, int ox)
             }
         } else {
             g_pane_prev_other = g_home_sel;
-            if (g_pane_anim_kind != 1) g_pane_anim_kind = 0;
+            if (g_pane_anim_kind == 1 && (pnow - g_pane_change_ms) < 500ULL)
+                g_pane_change_ms = pnow;
+            else if (g_pane_anim_kind != 1)
+                g_pane_anim_kind = 0;
         }
         g_pane_last_sel = g_home_sel;
     }
@@ -6211,7 +6215,7 @@ int main(void)
                              (g_screen == SCR_SEARCH && g_search_anim < 0.99f) ||
                              toast_anim_active() ||
                              (g_ctx_open && fabsf(g_ctx_scroll_anim - (float)g_ctx_scroll) > 0.02f) ||
-                             item_pill_any_active() || sw_anim_any_active() || gfx_wallpaper_is_fading() || gfx_marquee_needs_redraw());
+                             item_pill_any_active() || sw_anim_any_active() || gfx_wallpaper_is_fading() || gfx_marquee_needs_redraw() || gfx_scrollbar_anim_active());
 
         bool ui_burst = (!g_screen_off && (anim_pending || (tnow - g_last_activity_ms) < 1200));
         if (!g_screen_off || (y1_bt_a2dp_is_streaming() && (st.playing || player_is_rx_active())))

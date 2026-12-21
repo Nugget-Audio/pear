@@ -13,7 +13,7 @@
 #include "stb_image.h"
 
 #define ART_CACHE_SIZE 48
-#define ART_MAX_DIM    160
+#define ART_MAX_DIM    256
 
 struct art_slot {
     char              key[256];

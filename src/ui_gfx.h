@@ -123,6 +123,7 @@ void gfx_set_marquee_active(bool active);
 bool gfx_marquee_needs_redraw(void);
 void gfx_refresh_a11y_palette(void);
 void gfx_draw_scrollbar(int x, int y, int h, float scroll_pos, int visible_items, int total_items);
+bool gfx_scrollbar_anim_active(void);
 
 int  gfx_text_width(const char *utf8, float size_px, enum ui_font_weight weight);
 void gfx_draw_text(int x, int y, const char *utf8, float size_px,
