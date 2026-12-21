@@ -1,0 +1,26 @@
+# Build output
+build/
+*.o
+*.d
+*.a
+
+# Prebuilt third-party toolchains/libs (fetch separately, see README)
+third_party/ffmpeg_arm/
+third_party/ffmpeg_arm_static/
+
+# Staging / emulator scratch
+dist/
+*.log
+*.tmp
+*.bak
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

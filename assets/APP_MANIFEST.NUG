@@ -1,0 +1,9 @@
+# Nugget Y1 Software Manifest
+name=Pear
+name_ko=Pear
+id=pear
+version=1.0.0
+exec=pear
+icon=APP_ICN.PNG
+description=Music player for Innioasis Y1
+description_ko=이노아시스 Y1용 음악 플레이어
