@@ -2051,43 +2051,189 @@ static const struct art_bitmap *cf_slide_art_for(int slide_idx)
     return NULL;
 }
 
-static void render_music_slideshow_pane(int ox)
+static const uint16_t *media_slide_art(int mode, int idx, int *ow, int *oh)
 {
-    int rx = 240 + ox, rw = UI_W - 240, rx_c = rx + rw / 2;
+    if (mode == 0) {
+        const struct art_bitmap *a = cf_slide_art_for(idx);
+        if (a && a->rgb565) { *ow = a->w; *oh = a->h; return a->rgb565; }
+        return NULL;
+    }
+    if (mode == 1) {
+        int vc = videos_count();
+        if (vc <= 0) return NULL;
+        for (int tries = 0; tries < vc && tries < 8; tries++) {
+            const struct video_item *vi = videos_get((idx + tries) % vc);
+            if (!vi) continue;
+            struct ipod_track vt;
+            memset(&vt, 0, sizeof(vt));
+            vt.fs_path = vi->path;
+            vt.rb_path = vi->rb_path;
+            vt.artist = "";
+            vt.album = "";
+            const struct art_bitmap *a = album_art_get_for_track(&vt);
+            if (a && a->rgb565) { *ow = a->w; *oh = a->h; return a->rgb565; }
+        }
+        return NULL;
+    }
+    if (mode == 2) {
+        int pc = photos_count();
+        if (pc <= 0) return NULL;
+        const struct photo_bitmap *tb = photos_get_thumb(idx % pc);
+        if (tb && tb->rgb565) { *ow = tb->w; *oh = tb->h; return tb->rgb565; }
+        return NULL;
+    }
+    return NULL;
+}
+
+static void render_media_slideshow_pane(int mode, int rx, int rw, uint8_t alpha)
+{
+    int rx_c = rx + rw / 2;
     uint64_t tnow = now_ms();
     const uint64_t slide_ms = 6500ULL;
     const uint64_t fade_ms  = 700ULL;
-    int slide_idx = (g_db.album_count > 0) ? (int)((tnow / slide_ms) % (uint64_t)g_db.album_count) : 0;
+    int count = (mode == 0) ? g_db.album_count : (mode == 1) ? videos_count() : photos_count();
+    int slide_idx = (count > 0) ? (int)((tnow / slide_ms) % (uint64_t)count) : 0;
     uint64_t pos_ms = tnow % slide_ms;
-    const struct art_bitmap *art = cf_slide_art_for(slide_idx);
+    int aw = 0, ah = 0;
+    const uint16_t *art = media_slide_art(mode, slide_idx, &aw, &ah);
 
     if (art) {
-        float phase = (float)pos_ms / (float)slide_ms;
+        /* Continuous phase across [fade_ms .. slide_ms + fade_ms] so incoming image moves during crossfade
+         * and hands off seamlessly with zero jump when slide_idx advances */
+        const float total_span = (float)(slide_ms + fade_ms);
+        float phase = (float)(pos_ms + fade_ms) / total_span;
+        if (phase > 1.0f) phase = 1.0f;
         int dir = (int)((tnow / slide_ms) % 4ULL);
-        float pan_x = (dir == 0) ? phase : (dir == 1) ? (1.0f - phase) : 0.5f;
-        float pan_y = (dir == 2) ? phase : (dir == 3) ? (1.0f - phase) : 0.5f;
-        gfx_blit_rgb565_squircle_pan(rx, 0, rw, UI_H, 0, art->rgb565, art->w, art->h,
-                                     1.32f, pan_x, pan_y);
+        /* Authentic iPod Classic 7G diagonal Ken Burns pan */
+        float pan_x = (dir == 0 || dir == 2) ? phase : (1.0f - phase);
+        float pan_y = (dir == 0 || dir == 1) ? phase : (1.0f - phase);
+        if (alpha >= 250) {
+            gfx_blit_rgb565_squircle_pan(rx, 0, rw, UI_H, 0, art, aw, ah, 1.32f, pan_x, pan_y);
+        } else {
+            gfx_blit_rgb565_pan_alpha(rx, 0, rw, UI_H, art, aw, ah, 1.32f, pan_x, pan_y, alpha);
+        }
 
-        /* Smooth 700ms crossfade into next album artwork */
-        if (g_db.album_count > 1 && pos_ms >= (slide_ms - fade_ms)) {
-            int next_idx = (slide_idx + 1) % g_db.album_count;
-            const struct art_bitmap *nart = cf_slide_art_for(next_idx);
+        /* Smooth 700ms crossfade into next item (already moving from start of crossfade) */
+        if (alpha >= 250 && count > 1 && pos_ms >= (slide_ms - fade_ms)) {
+            int next_idx = (slide_idx + 1) % count;
+            int naw = 0, nah = 0;
+            const uint16_t *nart = media_slide_art(mode, next_idx, &naw, &nah);
             if (nart && nart != art) {
-                float ft = (float)(pos_ms - (slide_ms - fade_ms)) / (float)fade_ms;
+                uint64_t fade_el = pos_ms - (slide_ms - fade_ms);
+                float ft = (float)fade_el / (float)fade_ms;
                 if (ft > 1.0f) ft = 1.0f;
+                float nphase = (float)fade_el / total_span;
                 int ndir = (dir + 1) % 4;
-                float npx = (ndir == 0) ? 0.0f : (ndir == 1) ? 1.0f : 0.5f;
-                float npy = (ndir == 2) ? 0.0f : (ndir == 3) ? 1.0f : 0.5f;
-                gfx_blit_rgb565_pan_alpha(rx, 0, rw, UI_H, nart->rgb565, nart->w, nart->h,
+                float npx = (ndir == 0 || ndir == 2) ? nphase : (1.0f - nphase);
+                float npy = (ndir == 0 || ndir == 1) ? nphase : (1.0f - nphase);
+                gfx_blit_rgb565_pan_alpha(rx, 0, rw, UI_H, nart, naw, nah,
                                           1.32f, npx, npy, (uint8_t)roundf(ft * 255.0f));
             }
         }
         gfx_draw_ipod_pane_shadow(rx);
+    } else if (alpha >= 128) {
+        if (mode == 0) {
+            gfx_draw_bitmap("note_pane", rx + (rw - 147) / 2, 68);
+            char cnt[48];
+            format_count(cnt, sizeof(cnt), g_db.track_count, "Song", "Songs", "%d곡");
+            int cw = gfx_text_width(cnt, 32.0f, UI_FONT_SEMIBOLD);
+            gfx_draw_text(rx_c - cw / 2, 250, cnt, 32.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
+        } else if (mode == 1) {
+            gfx_draw_icon("film", rx + (rw - 110) / 2, 92, 110, 0xFFFFFFFFU);
+            int vc = videos_count();
+            char vbuf[40];
+            if (vc > 0) format_count(vbuf, sizeof(vbuf), vc, "Video", "Videos", "동영상 %d개");
+            else snprintf(vbuf, sizeof(vbuf), "%s", TR("No Videos", "동영상 없음"));
+            int vw = gfx_text_width(vbuf, 28.0f, UI_FONT_SEMIBOLD);
+            gfx_draw_text(rx_c - vw / 2, 248, vbuf, 28.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
+        } else {
+            gfx_draw_bitmap("photos_pane", rx + (rw - 195) / 2, 68);
+            int pc = photos_count();
+            char pbuf[40];
+            if (pc > 0) format_count(pbuf, sizeof(pbuf), pc, "Photo", "Photos", "사진 %d장");
+            else snprintf(pbuf, sizeof(pbuf), "%s", TR("No Photos", "사진 없음"));
+            int pw = gfx_text_width(pbuf, 32.0f, UI_FONT_SEMIBOLD);
+            gfx_draw_text(rx_c - pw / 2, 252, pbuf, 32.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
+        }
+        gfx_draw_ipod_pane_shadow(rx);
+    }
+}
+
+static void render_music_slideshow_pane(int ox)
+{
+    render_media_slideshow_pane(0, 240 + ox, UI_W - 240, 255);
+}
+
+static int      g_pane_last_sel = -1;
+static int      g_pane_prev_media = 0;
+static int      g_pane_cur_media = 0;
+static int      g_pane_prev_other = 3;
+static uint64_t g_pane_change_ms = 0;
+static int      g_pane_anim_kind = 0; /* 0=none, 1=media->other, 2=other->media, 3=media->media */
+
+static void render_home_non_media_pane(int sel, const struct player_status *st, int ox)
+{
+    int rx = 240 + ox, rw = UI_W - 240, rx_c = rx + rw / 2;
+    if (sel == 3) {
+        int ab_cnt = 0;
+        for (int i = 0; i < g_db.track_count; i++) {
+            if (ab_is_audiobook(g_db.tracks[i].fs_path, g_db.tracks[i].genre)) ab_cnt++;
+        }
+        gfx_draw_icon("headphones", rx + (rw - 110) / 2, 92, 110, 0xFFFFFFFFU);
+        char cnt[48];
+        format_count(cnt, sizeof(cnt), ab_cnt, "Audiobook", "Audiobooks", "오디오북 %d개");
+        int cw = gfx_text_width(cnt, 26.0f, UI_FONT_SEMIBOLD);
+        gfx_draw_text(rx_c - cw / 2, 248, cnt, 26.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
+        gfx_draw_ipod_pane_shadow(rx);
+    } else if (sel == 4) {
+        pear_render_extras_pane(ox, 0, 0, false);
+    } else if (sel == 5) {
+        float tot_gb = 0, used_gb = 0, free_gb = 0;
+        pear_get_storage_gb(&tot_gb, &used_gb, &free_gb);
+        float used_r = (tot_gb > 0.01f) ? (used_gb / tot_gb) : 0.15f;
+        const char *nm = "iPod";
+        int nw = gfx_text_width(nm, 32.0f, UI_FONT_SEMIBOLD);
+        gfx_draw_text(rx_c - nw / 2, 28, nm, 32.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
+        gfx_draw_bitmap("settings_logo", rx + (rw - 99) / 2, 105);
+        gfx_draw_ipod_disk_bar(rx + (rw - 186) / 2, 264, 186, 20, used_r);
+        char fbuf[40];
+        snprintf(fbuf, sizeof(fbuf), "%.1f GB Free", free_gb);
+        int fw = gfx_text_width(fbuf, 32.0f, UI_FONT_SEMIBOLD);
+        gfx_draw_text(rx_c - fw / 2, 296, fbuf, 32.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
+        gfx_draw_ipod_pane_shadow(rx);
+    } else if (sel == 6) {
+        const char *nm = "iPod";
+        int nw = gfx_text_width(nm, 32.0f, UI_FONT_SEMIBOLD);
+        gfx_draw_text(rx_c - nw / 2, 28, nm, 32.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
+        gfx_draw_bitmap("shuffle_pane", rx + (rw - 144) / 2, 104);
+        char cnt[48];
+        format_count(cnt, sizeof(cnt), g_db.track_count, "Song", "Songs", "%d곡");
+        int cw = gfx_text_width(cnt, 32.0f, UI_FONT_SEMIBOLD);
+        gfx_draw_text(rx_c - cw / 2, 288, cnt, 32.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
+        gfx_draw_ipod_pane_shadow(rx);
+    } else if (st && st->has_track && st->track_idx >= 0 && st->track_idx < g_db.track_count) {
+        const struct ipod_track *tr = &g_db.tracks[st->track_idx];
+        const struct art_bitmap *art = album_art_get_for_track(tr);
+        if (art) {
+            for (int s = 7; s >= 1; s--) {
+                uint32_t a = (uint32_t)(12 + (7 - s) * 4);
+                gfx_fill_round_rect(rx + 48 - s + 2, 78 - s + 4, 144 + s * 2, 144 + s * 2, s + 2, a << 24);
+            }
+            gfx_blit_rgb565_squircle(rx + 48, 78, 144, 144, 0, art->rgb565, art->w, art->h);
+        } else {
+            gfx_draw_bitmap("note_pane", rx + (rw - 147) / 2, 68);
+        }
+        int tw1 = gfx_text_width(tr->title, 26.0f, UI_FONT_SEMIBOLD);
+        gfx_draw_text_ellipsize(tw1 < 220 ? (rx_c - tw1 / 2) : (rx + 10), 248, 220, tr->title, 26.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
+        int tw2 = gfx_text_width(tr->artist, 20.0f, UI_FONT_SEMIBOLD);
+        gfx_draw_text_ellipsize(tw2 < 220 ? (rx_c - tw2 / 2) : (rx + 10), 282, 220, tr->artist, 20.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
+        int tw3 = gfx_text_width(tr->album, 20.0f, UI_FONT_SEMIBOLD);
+        gfx_draw_text_ellipsize(tw3 < 220 ? (rx_c - tw3 / 2) : (rx + 10), 308, 220, tr->album, 20.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
+        gfx_draw_ipod_pane_shadow(rx);
     } else {
         gfx_draw_bitmap("note_pane", rx + (rw - 147) / 2, 68);
         char cnt[48];
-        snprintf(cnt, sizeof(cnt), "%d %s", g_db.track_count, TR("Songs", "곡"));
+        format_count(cnt, sizeof(cnt), g_db.track_count, "Song", "Songs", "%d곡");
         int cw = gfx_text_width(cnt, 32.0f, UI_FONT_SEMIBOLD);
         gfx_draw_text(rx_c - cw / 2, 250, cnt, 32.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
         gfx_draw_ipod_pane_shadow(rx);
@@ -2124,99 +2270,101 @@ static void render_home(const struct player_status *st, int ox)
     }
     gfx_reset_clip();
 
-    /* Right 240px preview pane (exact Classic-7G.sbs per-item logic & bitmaps) */
-    int rx = 240 + ox, rw = UI_W - 240, rx_c = rx + rw / 2;
-    if (g_home_sel == 0) {
-        render_music_slideshow_pane(ox);
-    } else if (g_home_sel == 1) {
-        /* Videos: film icon + video count */
-        gfx_draw_icon("film", rx + (rw - 110) / 2, 92, 110, 0xFFFFFFFFU);
-        int vc = videos_count();
-        char vbuf[40];
-        if (vc > 0) format_count(vbuf, sizeof(vbuf), vc, "Video", "Videos", "동영상 %d개");
-        else snprintf(vbuf, sizeof(vbuf), "%s", TR("No Videos", "동영상 없음"));
-        int vw = gfx_text_width(vbuf, 28.0f, UI_FONT_SEMIBOLD);
-        gfx_draw_text(rx_c - vw / 2, 248, vbuf, 28.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
-        gfx_draw_ipod_pane_shadow(rx);
-    } else if (g_home_sel == 2) {
-        /* Photos: Classic-7G photos_pane.png + photo count */
-        gfx_draw_bitmap("photos_pane", rx + (rw - 195) / 2, 68);
-        int pc = photos_count();
-        char pbuf[40];
-        if (pc > 0) format_count(pbuf, sizeof(pbuf), pc, "Photo", "Photos", "사진 %d장");
-        else snprintf(pbuf, sizeof(pbuf), "%s", TR("No Photos", "사진 없음"));
-        int pw = gfx_text_width(pbuf, 32.0f, UI_FONT_SEMIBOLD);
-        gfx_draw_text(rx_c - pw / 2, 252, pbuf, 32.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
-        gfx_draw_ipod_pane_shadow(rx);
-    } else if (g_home_sel == 3) {
-        /* Audiobooks (Podcasts slot): headphones icon + audiobook count */
-        int ab_cnt = 0;
-        for (int i = 0; i < g_db.track_count; i++) {
-            if (ab_is_audiobook(g_db.tracks[i].fs_path, g_db.tracks[i].genre)) ab_cnt++;
-        }
-        gfx_draw_icon("headphones", rx + (rw - 110) / 2, 92, 110, 0xFFFFFFFFU);
-        char cnt[48];
-        snprintf(cnt, sizeof(cnt), "%d %s", ab_cnt, TR("Audiobooks", "오디오북"));
-        int cw = gfx_text_width(cnt, 26.0f, UI_FONT_SEMIBOLD);
-        gfx_draw_text(rx_c - cw / 2, 248, cnt, 26.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
-        gfx_draw_ipod_pane_shadow(rx);
-    } else if (g_home_sel == 4) {
-        /* Extras: Classic-7G world map + glossy analog clock + live hands + date */
-        pear_render_extras_pane(ox, 0, 0, false);
-    } else if (g_home_sel == 5) {
-        /* Settings: iPod name + settings_logo.png + disk_track/fill + GB Free */
-        float tot_gb = 0, used_gb = 0, free_gb = 0;
-        pear_get_storage_gb(&tot_gb, &used_gb, &free_gb);
-        float used_r = (tot_gb > 0.01f) ? (used_gb / tot_gb) : 0.15f;
-        const char *nm = "iPod";
-        int nw = gfx_text_width(nm, 32.0f, UI_FONT_SEMIBOLD);
-        gfx_draw_text(rx_c - nw / 2, 28, nm, 32.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
-        gfx_draw_bitmap("settings_logo", rx + (rw - 99) / 2, 105);
-        gfx_draw_ipod_disk_bar(rx + (rw - 186) / 2, 264, 186, 20, used_r);
-        char fbuf[40];
-        snprintf(fbuf, sizeof(fbuf), "%.1f GB Free", free_gb);
-        int fw = gfx_text_width(fbuf, 32.0f, UI_FONT_SEMIBOLD);
-        gfx_draw_text(rx_c - fw / 2, 296, fbuf, 32.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
-        gfx_draw_ipod_pane_shadow(rx);
-    } else if (g_home_sel == 6) {
-        /* Shuffle Songs: iPod name + shuffle_pane.png + song count */
-        const char *nm = "iPod";
-        int nw = gfx_text_width(nm, 32.0f, UI_FONT_SEMIBOLD);
-        gfx_draw_text(rx_c - nw / 2, 28, nm, 32.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
-        gfx_draw_bitmap("shuffle_pane", rx + (rw - 144) / 2, 104);
-        char cnt[48];
-        snprintf(cnt, sizeof(cnt), "%d %s", g_db.track_count, TR("Songs", "곡"));
-        int cw = gfx_text_width(cnt, 32.0f, UI_FONT_SEMIBOLD);
-        gfx_draw_text(rx_c - cw / 2, 288, cnt, 32.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
-        gfx_draw_ipod_pane_shadow(rx);
-    } else if (st && st->has_track && st->track_idx >= 0 && st->track_idx < g_db.track_count) {
-        /* Now Playing (or Videos/Bluetooth while playing): 144x144 cover + drop shadow + metadata */
-        const struct ipod_track *tr = &g_db.tracks[st->track_idx];
-        const struct art_bitmap *art = album_art_get_for_track(tr);
-        if (art) {
-            for (int s = 7; s >= 1; s--) {
-                uint32_t a = (uint32_t)(12 + (7 - s) * 4);
-                gfx_fill_round_rect(rx + 48 - s + 2, 78 - s + 4, 144 + s * 2, 144 + s * 2, s + 2, a << 24);
+    /* Right 240px preview pane with authentic iPod Classic 7G transitions:
+     * - Media (Music/Videos/Photos) <-> Other: 500ms hold, then 320ms slide right out / in
+     * - Media <-> Media: 350ms crossfade (unless still holding in other->media, avoiding early flicker) */
+    int rx = 240 + ox, rw = UI_W - 240;
+    uint64_t pnow = now_ms();
+    if (g_home_sel != g_pane_last_sel) {
+        bool prev_m = (g_pane_last_sel >= 0 && g_pane_last_sel <= 2);
+        bool cur_m  = (g_home_sel >= 0 && g_home_sel <= 2);
+        if (g_pane_last_sel < 0) {
+            g_pane_anim_kind = 0;
+            if (cur_m) g_pane_cur_media = g_home_sel;
+            else g_pane_prev_other = g_home_sel;
+        } else if (prev_m && !cur_m) {
+            if (g_pane_anim_kind == 2 && (pnow - g_pane_change_ms) < 500ULL) {
+                g_pane_anim_kind = 0;
+            } else {
+                g_pane_prev_media = g_pane_last_sel;
+                g_pane_anim_kind = 1;
+                g_pane_change_ms = pnow;
             }
-            gfx_blit_rgb565_squircle(rx + 48, 78, 144, 144, 0, art->rgb565, art->w, art->h);
+            g_pane_prev_other = g_home_sel;
+        } else if (!prev_m && cur_m) {
+            if (g_pane_anim_kind == 1 && (pnow - g_pane_change_ms) < 500ULL) {
+                g_pane_cur_media = g_home_sel;
+                g_pane_anim_kind = (g_pane_cur_media == g_pane_prev_media) ? 0 : 3;
+                g_pane_change_ms = pnow;
+            } else {
+                g_pane_prev_other = g_pane_last_sel;
+                g_pane_cur_media = g_home_sel;
+                g_pane_anim_kind = 2;
+                g_pane_change_ms = pnow;
+            }
+        } else if (prev_m && cur_m) {
+            if (g_pane_anim_kind == 2) {
+                /* Scrolling through Other -> Photos -> Videos -> Music: stay in hold, reset timer */
+                g_pane_cur_media = g_home_sel;
+                if ((pnow - g_pane_change_ms) < 500ULL)
+                    g_pane_change_ms = pnow;
+            } else {
+                g_pane_prev_media = g_pane_last_sel;
+                g_pane_cur_media = g_home_sel;
+                g_pane_anim_kind = 3;
+                g_pane_change_ms = pnow;
+            }
         } else {
-            gfx_draw_bitmap("note_pane", rx + (rw - 147) / 2, 68);
+            g_pane_prev_other = g_home_sel;
+            if (g_pane_anim_kind != 1) g_pane_anim_kind = 0;
         }
-        int tw1 = gfx_text_width(tr->title, 26.0f, UI_FONT_SEMIBOLD);
-        gfx_draw_text_ellipsize(tw1 < 220 ? (rx_c - tw1 / 2) : (rx + 10), 248, 220, tr->title, 26.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
-        int tw2 = gfx_text_width(tr->artist, 20.0f, UI_FONT_SEMIBOLD);
-        gfx_draw_text_ellipsize(tw2 < 220 ? (rx_c - tw2 / 2) : (rx + 10), 282, 220, tr->artist, 20.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
-        int tw3 = gfx_text_width(tr->album, 20.0f, UI_FONT_SEMIBOLD);
-        gfx_draw_text_ellipsize(tw3 < 220 ? (rx_c - tw3 / 2) : (rx + 10), 308, 220, tr->album, 20.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
-        gfx_draw_ipod_pane_shadow(rx);
+        g_pane_last_sel = g_home_sel;
+    }
+
+    if (g_home_sel >= 0 && g_home_sel <= 2) {
+        if (g_pane_anim_kind == 2) {
+            uint64_t dt = pnow - g_pane_change_ms;
+            render_home_non_media_pane(g_pane_prev_other, st, ox);
+            if (dt < 500ULL) {
+                /* Hold 0.5s on previous non-media pane before sliding media in from right */
+            } else if (dt < 820ULL) {
+                float t = (float)(dt - 500ULL) / 320.0f;
+                t = 1.0f - (1.0f - t) * (1.0f - t);
+                int sx = (int)roundf((1.0f - t) * (float)rw);
+                render_media_slideshow_pane(g_pane_cur_media, rx + sx, rw, 255);
+            } else {
+                g_pane_anim_kind = 0;
+                render_media_slideshow_pane(g_home_sel, rx, rw, 255);
+            }
+        } else if (g_pane_anim_kind == 3) {
+            uint64_t dt = pnow - g_pane_change_ms;
+            if (dt < 350ULL) {
+                float ft = (float)dt / 350.0f;
+                render_media_slideshow_pane(g_pane_prev_media, rx, rw, 255);
+                render_media_slideshow_pane(g_pane_cur_media, rx, rw, (uint8_t)roundf(ft * 255.0f));
+            } else {
+                g_pane_anim_kind = 0;
+                render_media_slideshow_pane(g_home_sel, rx, rw, 255);
+            }
+        } else {
+            render_media_slideshow_pane(g_home_sel, rx, rw, 255);
+        }
     } else {
-        /* Default fallback when nothing playing: note_pane.png + song count */
-        gfx_draw_bitmap("note_pane", rx + (rw - 147) / 2, 68);
-        char cnt[48];
-        snprintf(cnt, sizeof(cnt), "%d %s", g_db.track_count, TR("Songs", "곡"));
-        int cw = gfx_text_width(cnt, 32.0f, UI_FONT_SEMIBOLD);
-        gfx_draw_text(rx_c - cw / 2, 250, cnt, 32.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
-        gfx_draw_ipod_pane_shadow(rx);
+        render_home_non_media_pane(g_home_sel, st, ox);
+        /* Media -> Other transition: hold media slideshow for 0.5s then slide right out */
+        if (g_pane_anim_kind == 1) {
+            uint64_t dt = pnow - g_pane_change_ms;
+            if (dt < 500ULL) {
+                render_media_slideshow_pane(g_pane_prev_media, rx, rw, 255);
+            } else if (dt < 820ULL) {
+                float t = (float)(dt - 500ULL) / 320.0f;
+                t = t * t;
+                int sx = (int)roundf(t * (float)rw);
+                render_media_slideshow_pane(g_pane_prev_media, rx + sx, rw, 255);
+            } else {
+                g_pane_anim_kind = 0;
+            }
+        }
     }
 }
 
@@ -6041,8 +6189,9 @@ int main(void)
 
         float target_blur = (g_screen == SCR_NOW_PLAYING && g_show_lyrics) ? 1.0f :
                             ((!g_menu_blur || g_screen == SCR_HOME || g_screen == SCR_NOW_PLAYING) ? 0.0f : 1.0f);
-        bool home_art_anim = (!g_screen_off && !g_usb_active && g_db.album_count > 0 &&
-                              ((g_screen == SCR_HOME && g_home_sel == 0) || g_screen == SCR_MUSIC_MENU));
+        bool home_art_anim = (!g_screen_off && !g_usb_active &&
+                              ((g_screen == SCR_HOME && (g_pane_anim_kind != 0 || (g_home_sel >= 0 && g_home_sel <= 2))) ||
+                               (g_screen == SCR_MUSIC_MENU && g_db.album_count > 0)));
         float modal_target = (g_ctx_open || g_pl_pick_open || g_vol_warn_open || g_slider_open || g_dd_open) ? 1.0f : 0.0f;
         float slider_target = (float)(g_brightness - 1) / 99.0f;
         if (g_screen_enter_ms == 0) g_screen_enter_ms = tnow;
@@ -6050,6 +6199,7 @@ int main(void)
         float cf_flip_target = g_cf_flipped ? 1.0f : 0.0f;
         bool anim_pending = (g_trans_dir != 0 ||
                              home_art_anim ||
+                             (g_screen == SCR_HOME && (g_pane_anim_kind != 0 || (g_home_sel >= 0 && g_home_sel <= 2))) ||
                              fabsf(g_title_clock_alpha - title_clock_target) > 0.01f ||
                              (g_screen == SCR_NOW_PLAYING && g_np_bar_anim_ms > 0 && (tnow - g_np_bar_anim_ms) < 230ULL) ||
                              (g_screen == SCR_COVERFLOW && fabsf(g_cf_flip_anim - cf_flip_target) > 0.01f) ||

@@ -1422,8 +1422,8 @@ void gfx_trans_composite(float progress, int dir, int kind)
     float ease = 1.0f - inv * inv * inv; /* cubic ease-out */
     memcpy(g_trans_cur, fb, sizeof(g_trans_cur));
 
-    /* Title bar (y = 0..29) stays FIXED (never slides), matching Apple iPod Classic 7G (slide-l.mp4) */
-    const int hdr_h = 30;
+    /* Slide top header bar only on dual-pane <-> single-pane (kind 1 & 2); keep fixed otherwise */
+    const int hdr_h = (kind == 1 || kind == 2) ? 0 : 30;
     const int half_w = UI_W / 2; /* 240 */
 
     if (kind == 1) {
@@ -2140,7 +2140,9 @@ void gfx_draw_battery_icon_mono(int x, int y, int pct, bool charging, uint32_t c
 void gfx_draw_scrollbar(int x, int y, int h, float scroll_pos, int visible_items, int total_items)
 {
     if (total_items <= visible_items || h < 20) return;
-    /* Exact iPod Classic 7G: thin 6px #8C8E8C capsule, no track */
+    if (y1_wheel_pads_available() && y1_wheel_pads_is_enabled() && !y1_wheel_pads_is_touched())
+        return;
+    /* Translucent darker capsule (0.5 opacity) with white border (0.6 opacity) */
     int track_w = 6;
     float ratio = (float)visible_items / (float)total_items;
     int thumb_h = (int)(h * ratio);
@@ -2151,7 +2153,8 @@ void gfx_draw_scrollbar(int x, int y, int h, float scroll_pos, int visible_items
     if (frac < 0.0f) frac = 0.0f;
     if (frac > 1.0f) frac = 1.0f;
     int thumb_y = y + (int)((h - thumb_h) * frac);
-    gfx_fill_round_rect(x, thumb_y, track_w, thumb_h, 3, 0xFF8C8E8CU);
+    gfx_fill_round_rect(x, thumb_y, track_w, thumb_h, 3, 0x80242628U);
+    gfx_stroke_round_rect(x, thumb_y, track_w, thumb_h, 3, 1, 0x99FFFFFFU);
 }
 
 void gfx_blit_rgb565_squircle_pan(int x, int y, int dst_w, int dst_h, int r,
