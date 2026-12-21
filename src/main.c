@@ -6199,6 +6199,13 @@ int main(void)
         float modal_target = (g_ctx_open || g_pl_pick_open || g_vol_warn_open || g_slider_open || g_dd_open) ? 1.0f : 0.0f;
         float slider_target = (float)(g_brightness - 1) / 99.0f;
         if (g_screen_enter_ms == 0) g_screen_enter_ms = tnow;
+        if (g_screen == SCR_NOW_PLAYING && g_np_view_mode != 0 &&
+            tnow >= g_last_activity_ms && (tnow - g_last_activity_ms) >= 10000ULL) {
+            g_np_prev_mode = g_np_view_mode;
+            g_np_view_mode = 0;
+            g_np_bar_anim_ms = tnow;
+            dirty = true;
+        }
         float title_clock_target = (g_time_in_title && (tnow - g_last_activity_ms >= 10000ULL)) ? 1.0f : 0.0f;
         float cf_flip_target = g_cf_flipped ? 1.0f : 0.0f;
         bool anim_pending = (g_trans_dir != 0 ||
