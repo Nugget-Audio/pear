@@ -568,17 +568,25 @@ void gfx_blit_rgb565_coverflow(int dx, int dy, int dw, int dh,
     if (tilt >  1.0f) tilt =  1.0f;
     if (darken_pct < 0) darken_pct = 0;
     if (darken_pct > 70) darken_pct = 70;
-    int bright = 255 - (darken_pct * 255) / 100;
+    uint32_t bright = (uint32_t)(255 - (darken_pct * 255) / 100);
 
     float abs_t = fabsf(tilt);
     int taper = (int)roundf((float)dh * 0.16f * abs_t);
     int refl_h = dh / 3;
+    uint32_t refl_a_max = (110U * bright) >> 8;
 
-    for (int col = 0; col < dw; col++) {
+    int col_start = (dx < g_clip_x0) ? (g_clip_x0 - dx) : 0;
+    int col_end = (dx + dw > g_clip_x1) ? (g_clip_x1 - dx) : dw;
+    if (col_start >= col_end) return;
+
+    uint32_t sx_step = ((uint32_t)sw << 16) / (uint32_t)dw;
+    uint32_t sx_fp = (uint32_t)col_start * sx_step;
+
+    for (int col = col_start; col < col_end; col++, sx_fp += sx_step) {
         int x = dx + col;
-        if (x < g_clip_x0 || x >= g_clip_x1) continue;
-        int sx = (col * sw) / dw;
+        int sx = (int)(sx_fp >> 16);
         if (sx >= sw) sx = sw - 1;
+        const uint16_t *src_col = rgb565 + sx;
 
         int inset = 0;
         if (taper > 0) {
@@ -590,33 +598,51 @@ void gfx_blit_rgb565_coverflow(int dx, int dy, int dw, int dh,
         int col_h = col_bot - col_top;
         if (col_h <= 1) continue;
 
-        for (int y = col_top; y < col_bot; y++) {
-            if (y < g_clip_y0 || y >= g_clip_y1) continue;
-            int sy = ((y - col_top) * sh) / col_h;
-            if (sy >= sh) sy = sh - 1;
-            uint32_t sp = g_rgb565_lut[rgb565[sy * sw + sx]];
-            if (bright < 255) {
-                uint32_t r = (((sp >> 16) & 0xFF) * (uint32_t)bright) >> 8;
-                uint32_t g = (((sp >> 8)  & 0xFF) * (uint32_t)bright) >> 8;
-                uint32_t b = (( sp        & 0xFF) * (uint32_t)bright) >> 8;
-                sp = 0xFF000000U | (r << 16) | (g << 8) | b;
+        uint32_t sy_step = ((uint32_t)sh << 16) / (uint32_t)col_h;
+        int y0 = col_top < g_clip_y0 ? g_clip_y0 : col_top;
+        int y1 = col_bot > g_clip_y1 ? g_clip_y1 : col_bot;
+        if (y0 < y1) {
+            uint32_t sy_fp = (uint32_t)(y0 - col_top) * sy_step;
+            uint32_t *dst = fb + y0 * UI_W + x;
+            if (bright >= 255U) {
+                for (int y = y0; y < y1; y++, sy_fp += sy_step, dst += UI_W) {
+                    int sy = (int)(sy_fp >> 16);
+                    if (sy >= sh) sy = sh - 1;
+                    *dst = g_rgb565_lut[src_col[sy * sw]];
+                }
+            } else {
+                for (int y = y0; y < y1; y++, sy_fp += sy_step, dst += UI_W) {
+                    int sy = (int)(sy_fp >> 16);
+                    if (sy >= sh) sy = sh - 1;
+                    uint32_t sp = g_rgb565_lut[src_col[sy * sw]];
+                    uint32_t rb = (((sp & 0x00FF00FFU) * bright) >> 8) & 0x00FF00FFU;
+                    uint32_t g  = (((sp & 0x0000FF00U) * bright) >> 8) & 0x0000FF00U;
+                    *dst = 0xFF000000U | rb | g;
+                }
             }
-            fb[y * UI_W + x] = sp;
         }
 
-        for (int ry = 0; ry < refl_h; ry++) {
-            int y = col_bot + 1 + ry;
-            if (y < g_clip_y0 || y >= g_clip_y1) continue;
-            int sy = sh - 1 - ((ry * sh) / col_h);
-            if (sy < 0) sy = 0;
-            uint32_t sp = g_rgb565_lut[rgb565[sy * sw + sx]];
-            uint32_t a = (uint32_t)((110 * bright / 255) * (refl_h - ry) / refl_h);
-            uint32_t dp = fb[y * UI_W + x];
-            uint32_t ia = 255 - a;
-            uint32_t r = (((sp >> 16) & 0xFF) * a + ((dp >> 16) & 0xFF) * ia) / 255;
-            uint32_t g = (((sp >> 8)  & 0xFF) * a + ((dp >> 8)  & 0xFF) * ia) / 255;
-            uint32_t b = (( sp        & 0xFF) * a + ( dp        & 0xFF) * ia) / 255;
-            fb[y * UI_W + x] = 0xFF000000U | (r << 16) | (g << 8) | b;
+        if (refl_h > 0 && refl_a_max > 0) {
+            int ry_top = col_bot + 1;
+            int ry0 = (ry_top < g_clip_y0) ? (g_clip_y0 - ry_top) : 0;
+            int ry1 = (ry_top + refl_h > g_clip_y1) ? (g_clip_y1 - ry_top) : refl_h;
+            if (ry0 < ry1) {
+                uint32_t rsy_fp = (uint32_t)ry0 * sy_step;
+                uint32_t a_step = (refl_a_max << 16) / (uint32_t)refl_h;
+                uint32_t a_fp = (uint32_t)(refl_h - ry0) * a_step;
+                uint32_t *dst = fb + (ry_top + ry0) * UI_W + x;
+                for (int ry = ry0; ry < ry1; ry++, rsy_fp += sy_step, a_fp -= a_step, dst += UI_W) {
+                    int sy = sh - 1 - (int)(rsy_fp >> 16);
+                    if (sy < 0) sy = 0;
+                    uint32_t sp = g_rgb565_lut[src_col[sy * sw]];
+                    uint32_t a = a_fp >> 16;
+                    uint32_t ia = 256U - a;
+                    uint32_t dp = *dst;
+                    uint32_t rb = (((sp & 0x00FF00FFU) * a + (dp & 0x00FF00FFU) * ia) >> 8) & 0x00FF00FFU;
+                    uint32_t g  = (((sp & 0x0000FF00U) * a + (dp & 0x0000FF00U) * ia) >> 8) & 0x0000FF00U;
+                    *dst = 0xFF000000U | rb | g;
+                }
+            }
         }
     }
 }

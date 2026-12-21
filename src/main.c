@@ -401,10 +401,13 @@ static int   g_artist_album_count = 0;
 static int   g_artist_album_cap = 0;
 static char  g_artist_album_artist[96] = "";
 
+static bool  g_filter_is_search = false;
+
 static void reset_filter_list(void)
 {
     g_filter_count = 0;
     g_filter_is_album = false;
+    g_filter_is_search = false;
 }
 
 static int cmp_filter_track_num(const void *a, const void *b)
@@ -2025,6 +2028,16 @@ static void render_home(const struct player_status *st, int ox)
     int rx = 240 + ox, rw = UI_W - 240, rx_c = rx + rw / 2;
     if (g_home_sel == 0) {
         render_music_slideshow_pane(ox);
+    } else if (g_home_sel == 1) {
+        /* Videos: film icon + video count */
+        gfx_draw_icon("film", rx + (rw - 110) / 2, 92, 110, 0xFFFFFFFFU);
+        int vc = videos_count();
+        char vbuf[40];
+        if (vc > 0) snprintf(vbuf, sizeof(vbuf), TR("%d Videos", "동영상 %d개"), vc);
+        else snprintf(vbuf, sizeof(vbuf), "%s", TR("No Videos", "동영상 없음"));
+        int vw = gfx_text_width(vbuf, 28.0f, UI_FONT_SEMIBOLD);
+        gfx_draw_text(rx_c - vw / 2, 248, vbuf, 28.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
+        gfx_draw_ipod_pane_shadow(rx);
     } else if (g_home_sel == 2) {
         /* Photos: Classic-7G photos_pane.png + photo count */
         gfx_draw_bitmap("photos_pane", rx + (rw - 195) / 2, 68);
@@ -2081,7 +2094,10 @@ static void render_home(const struct player_status *st, int ox)
         const struct ipod_track *tr = &g_db.tracks[st->track_idx];
         const struct art_bitmap *art = album_art_get_for_track(tr);
         if (art) {
-            gfx_fill_rect(rx + 50, 82, 144, 144, 0x48000000U);
+            for (int s = 7; s >= 1; s--) {
+                uint32_t a = (uint32_t)(12 + (7 - s) * 4);
+                gfx_fill_round_rect(rx + 48 - s + 2, 78 - s + 4, 144 + s * 2, 144 + s * 2, s + 2, a << 24);
+            }
             gfx_blit_rgb565_squircle(rx + 48, 78, 144, 144, 0, art->rgb565, art->w, art->h);
         } else {
             gfx_draw_bitmap("note_pane", rx + (rw - 147) / 2, 68);
@@ -2126,7 +2142,7 @@ static void render_coverflow(const struct player_status *st, int ox)
     if (center_i < 0) center_i = 0;
     if (center_i >= g_db.album_count) center_i = g_db.album_count - 1;
 
-    /* Painter's order: draw far side covers first, center cover last on top */
+    /* Painter's order: draw all 9 covers (far side first, center on top) */
     static const int draw_order[9] = { -4, 4, -3, 3, -2, 2, -1, 1, 0 };
     gfx_set_clip_y(44, UI_H);
     for (int k = 0; k < 9; k++) {
@@ -2326,13 +2342,13 @@ static int current_list_count(void)
     if (g_screen == SCR_COVERFLOW) return g_db.album_count;
     if (g_screen == SCR_PHOTOS) return photos_count();
     if (g_screen == SCR_VIDEOS) return videos_count();
-    if (g_screen == SCR_SONGS) return g_db.track_count > 0 ? (g_db.track_count + 1) : 0;
+    if (g_screen == SCR_SONGS) return g_db.track_count;
     if (g_screen == SCR_ARTISTS) return g_db.artist_count;
     if (g_screen == SCR_ARTIST_ALBUMS) return g_artist_album_count;
     if (g_screen == SCR_ALBUMS) return g_db.album_count;
     if (g_screen == SCR_PLAYLISTS) return g_db.playlist_count;
     if (g_screen == SCR_FAV_RATINGS) return NUM_FAV_RATING_ITEMS;
-    if (g_screen == SCR_FILTERED_SONGS) return g_filter_count > 0 ? (g_filter_count + 1) : 0;
+    if (g_screen == SCR_FILTERED_SONGS) return g_filter_is_search ? (g_filter_count + 1) : g_filter_count;
     if (g_screen == SCR_QUEUE) {
         struct player_status st;
         player_get_status(&st);
@@ -2421,8 +2437,7 @@ static void render_list_screen(const struct player_status *st, int ox)
                         g_screen == SCR_PLAYLISTS || g_screen == SCR_FAV_RATINGS || g_screen == SCR_VIDEOS ||
                         g_screen == SCR_SMART_MIXES ||
                         g_screen == SCR_BT_PAIRED || g_screen == SCR_BT_NEW || g_screen == SCR_BT_FORGET);
-    bool has_shuffle_top = (g_screen == SCR_SONGS && g_db.track_count > 0) ||
-                           (g_screen == SCR_FILTERED_SONGS && g_filter_count > 0);
+    bool has_search_top = (g_screen == SCR_FILTERED_SONGS && g_filter_is_search);
     /* Exact zero-peek geometry:
      * - Two-line lists: 6 x 55px = 330px (y=30..360 exact)
      * - Settings: 7 x 36px = 252px (y=30..282 exact, bottom hint band 282..360)
@@ -2461,12 +2476,11 @@ static void render_list_screen(const struct player_status *st, int ox)
         if (g_screen == SCR_SONGS || g_screen == SCR_FILTERED_SONGS || g_screen == SCR_QUEUE) {
             uint32_t fg = sel ? COL_SEL_TEXT : COL_TEXT;
             uint32_t sub_fg = sel ? COL_SEL_TEXT : COL_TEXT_DIM;
-            if (has_shuffle_top && idx == 0) {
-                gfx_draw_bitmap("shuffle_icon", x + 14, y + (row_h - 24) / 2);
-                gfx_draw_text(x + 52, is_two_line ? (y + (row_h - 32) / 2) : (y + 1), TR_ID(STR_SHUFFLE), 32.0f, UI_FONT_SEMIBOLD, fg);
+            if (has_search_top && idx == 0) {
+                gfx_draw_text(x + 14, is_two_line ? (y + (row_h - 32) / 2) : (y + 1), TR_ID(STR_SEARCH), 32.0f, UI_FONT_SEMIBOLD, fg);
                 if (sel) gfx_draw_ipod_chevron(x + w - 22, y + (row_h - 17) / 2, 0xFFFFFFFFU);
             } else {
-            int row_idx = has_shuffle_top ? (idx - 1) : idx;
+            int row_idx = has_search_top ? (idx - 1) : idx;
             int ti = (g_screen == SCR_SONGS) ? row_idx :
                      (g_screen == SCR_FILTERED_SONGS) ? g_filter_indices[row_idx] :
                      (row_idx < q_n ? q_buf[row_idx] : 0);
@@ -3635,8 +3649,8 @@ static void execute_search_query(void)
         show_toast(TR_ID(STR_TYPE_A_SEARCH_TERM), 1100);
         return;
     }
-    snprintf(g_filter_title, sizeof(g_filter_title), "%s: %s", TR_ID(STR_SEARCH), g_search_buf);
     reset_filter_list();
+    g_filter_is_search = true;
     for (int i = 0; i < g_db.track_count; i++) {
         if (ci_contains(g_db.tracks[i].title, g_search_buf) ||
             ci_contains(g_db.tracks[i].artist, g_search_buf) ||
@@ -3648,6 +3662,7 @@ static void execute_search_query(void)
         show_toast(TR_ID(STR_NO_MATCHES_FOUND), 1200);
         return;
     }
+    snprintf(g_filter_title, sizeof(g_filter_title), TR("Search Results: %d", "검색 결과: %d"), g_filter_count);
     push_screen(SCR_FILTERED_SONGS);
 }
 
@@ -4668,26 +4683,22 @@ static void handle_short_select(const struct player_status *st)
         open_artist_album_tracks(g_artist_album_groups[g_list_sel].name);
     } else if (g_screen == SCR_SONGS) {
         if (y1_bt_is_receiver_mode()) y1_bt_set_receiver_mode(false);
-        if (g_list_sel == 0) {
-            start_shuffle_all();
-        } else {
-            play_all_tracks(g_list_sel - 1);
-        }
+        play_all_tracks(g_list_sel);
         save_resume_state();
         push_screen(SCR_NOW_PLAYING);
     } else if (g_screen == SCR_FILTERED_SONGS) {
+        if (g_filter_is_search && g_list_sel == 0) {
+            pop_screen();
+            return;
+        }
         if (y1_bt_is_receiver_mode()) y1_bt_set_receiver_mode(false);
-        if (g_list_sel == 0 && g_filter_count > 0) {
-            player_set_shuffle(true);
-            player_play_queue(g_filter_indices, g_filter_count, rand() % g_filter_count);
-        } else {
-            int ti = g_filter_indices[g_list_sel - 1];
-            player_play_queue(g_filter_indices, g_filter_count, g_list_sel - 1);
-            if (ti >= 0 && ti < g_db.track_count &&
-                ab_is_audiobook(g_db.tracks[ti].fs_path, g_db.tracks[ti].genre)) {
-                uint32_t bm = ab_load_bookmark(g_db.tracks[ti].fs_path);
-                if (bm > 2000) player_seek_delta_ms((int32_t)bm);
-            }
+        int ridx = g_filter_is_search ? (g_list_sel - 1) : g_list_sel;
+        int ti = g_filter_indices[ridx];
+        player_play_queue(g_filter_indices, g_filter_count, ridx);
+        if (ti >= 0 && ti < g_db.track_count &&
+            ab_is_audiobook(g_db.tracks[ti].fs_path, g_db.tracks[ti].genre)) {
+            uint32_t bm = ab_load_bookmark(g_db.tracks[ti].fs_path);
+            if (bm > 2000) player_seek_delta_ms((int32_t)bm);
         }
         save_resume_state();
         push_screen(SCR_NOW_PLAYING);
