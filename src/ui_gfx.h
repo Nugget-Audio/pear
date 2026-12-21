@@ -88,6 +88,7 @@ void gfx_draw_ipod_pane(int x0);
 void gfx_draw_ipod_pane_shadow(int x0);
 void gfx_draw_ipod_titlebar(int w);
 bool gfx_draw_bitmap(const char *name, int x, int y);
+bool gfx_draw_bitmap_tinted(const char *name, int x, int y, uint32_t color);
 bool gfx_draw_bitmap_clipped_w(const char *name, int x, int y, int clip_w);
 bool gfx_draw_bitmap_frame(const char *name, int x, int y, int frame_idx, int total_frames);
 void gfx_draw_ipod_play_glyph(int x, int y, bool playing);
@@ -113,6 +114,7 @@ void gfx_blit_rgb565_pan_alpha(int x, int y, int dst_w, int dst_h,
                                float zoom, float pan_x, float pan_y, uint8_t alpha);
 void gfx_blit_rgb565_fit_zoom(const uint16_t *src, int src_w, int src_h, float zoom);
 void gfx_draw_battery_icon(int x, int y, int pct, bool charging, uint32_t color);
+void gfx_draw_battery_icon_mono(int x, int y, int pct, bool charging, uint32_t color);
 void gfx_set_clip_y(int y0, int y1);
 void gfx_reset_clip(void);
 void gfx_marquee_begin_frame(void);

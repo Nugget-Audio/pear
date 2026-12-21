@@ -477,7 +477,7 @@ void gfx_blit_rgb565_tilt_reflect(int dx, int dy, int dw, int dh, const uint16_t
         dh = fit_h;
     }
 
-    int taper = dh / 11; /* ~9% perspective taper on the right edge */
+    int taper = dh / 16; /* ~6% perspective taper on the right edge */
     int refl_h = dh / 4;
 
     /* Faint tilt-adapted drop shadow along the right tilted edge */
@@ -1683,6 +1683,31 @@ bool gfx_draw_bitmap(const char *name, int x, int y)
     return true;
 }
 
+bool gfx_draw_bitmap_tinted(const char *name, int x, int y, uint32_t color)
+{
+    const struct pear_bmp_entry *e = get_pear_bmp(name);
+    if (!e || !e->rgba) return false;
+    uint32_t rgb = color & 0x00FFFFFFU;
+    uint8_t ca = (uint8_t)((color >> 24) & 0xFFU);
+    if (ca == 0) ca = 255;
+    for (int row = 0; row < e->h; row++) {
+        int py = y + row;
+        if (py < g_clip_y0 || py >= g_clip_y1) continue;
+        const uint8_t *srow = e->rgba + (size_t)row * (size_t)e->w * 4U;
+        for (int col = 0; col < e->w; col++) {
+            int px = x + col;
+            if (px < g_clip_x0 || px >= g_clip_x1) continue;
+            uint8_t a = (uint8_t)(((uint32_t)srow[col * 4 + 3] * (uint32_t)ca) / 255U);
+            if (a == 0) continue;
+            if (a == 255)
+                fb[py * UI_W + px] = 0xFF000000U | rgb;
+            else
+                blend_pixel(px, py, rgb, a);
+        }
+    }
+    return true;
+}
+
 bool gfx_draw_bitmap_clipped_w(const char *name, int x, int y, int clip_w)
 {
     const struct pear_bmp_entry *e = get_pear_bmp(name);
@@ -2082,6 +2107,34 @@ void gfx_draw_battery_icon(int x, int y, int pct, bool charging, uint32_t color)
     if (lvl > 20) lvl = 20;
     int frame = charging ? (22 + lvl) : (1 + lvl);
     gfx_draw_bitmap_frame("status_battery", x, y, frame, 43);
+}
+
+void gfx_draw_battery_icon_mono(int x, int y, int pct, bool charging, uint32_t color)
+{
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    uint32_t col = (color & 0xFF000000U) ? color : (0xFF000000U | color);
+    /* 39x20 monotone iPod Classic battery: 35x20 body + 3x8 right nub */
+    int bw = 35, bh = 20;
+    gfx_fill_rect(x, y, bw, 2, col);
+    gfx_fill_rect(x, y + bh - 2, bw, 2, col);
+    gfx_fill_rect(x, y, 2, bh, col);
+    gfx_fill_rect(x + bw - 2, y, 2, bh, col);
+    gfx_fill_rect(x + bw, y + 6, 3, 8, col);
+    int inner_w = bw - 8;
+    int fill_w = (inner_w * pct + 50) / 100;
+    if (pct > 0 && fill_w < 2) fill_w = 2;
+    if (fill_w > inner_w) fill_w = inner_w;
+    if (fill_w > 0)
+        gfx_fill_rect(x + 4, y + 4, fill_w, bh - 8, col);
+    if (charging) {
+        /* Subtle charging bolt cutout/accent in center */
+        uint32_t bolt = ((col & 0x00FFFFFFU) == 0x00FFFFFFU) ? 0xFF000000U : 0xFFFFFFFFU;
+        gfx_fill_rect(x + 15, y + 6, 5, 2, bolt);
+        gfx_fill_rect(x + 13, y + 8, 7, 2, bolt);
+        gfx_fill_rect(x + 16, y + 10, 5, 2, bolt);
+        gfx_fill_rect(x + 14, y + 12, 4, 2, bolt);
+    }
 }
 
 void gfx_draw_scrollbar(int x, int y, int h, float scroll_pos, int visible_items, int total_items)
@@ -2582,11 +2635,12 @@ void gfx_draw_text_ellipsize(int x, int y, int max_w, const char *utf8, float si
         memcpy(buf + mid, "...", 4);
         if (gfx_text_width(buf, size_px, weight) <= max_w) {
             best = mid;
-            if (mid == hi) break;
-            lo = mid + 1;
-            while (lo < hi && ((unsigned char)utf8[lo] & 0xC0) == 0x80) lo++;
+            size_t next = mid + 1;
+            while (next <= len && ((unsigned char)utf8[next] & 0xC0) == 0x80) next++;
+            if (next > hi) break;
+            lo = next;
         } else {
-            if (mid == 0) break;
+            if (mid <= lo) break;
             hi = mid - 1;
         }
     }

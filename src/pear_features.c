@@ -285,7 +285,7 @@ void pear_render_about_screen(int ox, int card_idx, const struct ipod_db *db,
     gethostname(devname, sizeof(devname) - 1);
     if (!devname[0]) snprintf(devname, sizeof(devname), "Pear");
     gfx_draw_text(12 + ox, 4, devname, 19.5f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
-    gfx_draw_battery_icon(UI_W - 44 + ox, 6, bat_pct, bat_chg, 0);
+    gfx_draw_battery_icon_mono(UI_W - 44 + ox, 5, bat_pct, bat_chg, 0xFFFFFFFFU);
 
     float tot_gb = 0, used_gb = 0, free_gb = 0;
     pear_get_storage_gb(&tot_gb, &used_gb, &free_gb);

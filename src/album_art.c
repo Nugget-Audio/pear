@@ -271,7 +271,8 @@ static bool scan_m4a_covr(FILE *f, uint64_t end_off, int depth, struct art_bitma
 static bool try_m4a_covr(const char *path, struct art_bitmap *out)
 {
     const char *dot = strrchr(path, '.');
-    if (!dot || (strcasecmp(dot, ".m4a") != 0 && strcasecmp(dot, ".m4b") != 0 && strcasecmp(dot, ".mp4") != 0))
+    if (!dot || (strcasecmp(dot, ".m4a") != 0 && strcasecmp(dot, ".m4b") != 0 &&
+                 strcasecmp(dot, ".m4v") != 0 && strcasecmp(dot, ".mp4") != 0))
         return false;
     FILE *f = fopen(path, "rb");
     if (!f) return false;

@@ -69,7 +69,8 @@ enum screen_id {
     SCR_BOOKS,
     SCR_BOOK_READ,
     SCR_GENRES,
-    SCR_YEARS
+    SCR_YEARS,
+    SCR_CAT_ARTISTS
 };
 
 static int  g_lang = 0;
@@ -81,6 +82,8 @@ static int  g_use_ipod_db = 1;         /* 1 = iPod DB, 0 = Normal Files */
 static int  g_screen_timeout_sec = 15; /* 15, 30, 60, 120, 0 (Never) */
 static int  g_hold_enabled = 1;        /* 1 = Double-click MENU toggles HOLD */
 static int  g_screen_off_media_keys = 1; /* 1 = Play/Next/Prev work while screen off & not HOLD */
+static int  g_show_years = 0;          /* 0 = hidden by default, toggle in Settings > Advanced */
+static int  g_show_ratings = 0;        /* 0 = hidden by default, toggle in Settings > Advanced */
 static bool g_hold_active = false;
 static bool g_menu_pending = false;
 static uint64_t g_menu_last_ms = 0;
@@ -402,8 +405,21 @@ static struct ipod_group *g_artist_album_groups = NULL;
 static int   g_artist_album_count = 0;
 static int   g_artist_album_cap = 0;
 static char  g_artist_album_artist[96] = "";
-static int   g_artist_album_mode = 0; /* 0 = artist, 1 = genre, 2 = year */
+static int   g_artist_album_mode = 0; /* 0 = artist, 1 = genre, 2 = year, 3 = rating */
 static uint16_t g_artist_album_year = 0;
+static int   g_artist_album_rating = 0;
+
+static char  g_cat_artists[256][96];
+static int   g_cat_artist_count = 0;
+static int   g_cat_mode = 0;
+static char  g_cat_label[96] = "";
+static uint16_t g_cat_year = 0;
+static int   g_cat_rating = 0;
+
+static int cmp_cat_artist(const void *a, const void *b)
+{
+    return strcasecmp((const char *)a, (const char *)b);
+}
 
 static bool  g_filter_is_search = false;
 
@@ -1053,6 +1069,8 @@ static void load_prefs(void)
                 else if (strcmp(k, "lang") == 0 && v >= 0 && v <= 1) g_lang = v;
                 else if (strcmp(k, "brightness") == 0 && v >= 5 && v <= 100) g_brightness = v;
                 else if (strcmp(k, "eq_preset") == 0 && v >= 0 && v < PEAR_EQ_COUNT) g_eq_preset = v;
+                else if (strcmp(k, "show_years") == 0) g_show_years = v ? 1 : 0;
+                else if (strcmp(k, "show_ratings") == 0) g_show_ratings = v ? 1 : 0;
             }
         }
         fclose(f);
@@ -1066,9 +1084,9 @@ static void save_meui_prefs(void)
     mkdir("/mnt/sdcard/.pear", 0777);
     FILE *f = fopen(MEUI_CONF_PATH, "w");
     if (!f) return;
-    fprintf(f, "vol_step=%d\nseek_sec=%d\nuse_ipod_db=%d\nscreen_timeout=%d\nsafe_vol=%d\nwp_album_art=%d\nhold_mode=%d\nscreen_off_media_keys=%d\nlang=%d\nbrightness=%d\neq_preset=%d\n",
+    fprintf(f, "vol_step=%d\nseek_sec=%d\nuse_ipod_db=%d\nscreen_timeout=%d\nsafe_vol=%d\nwp_album_art=%d\nhold_mode=%d\nscreen_off_media_keys=%d\nlang=%d\nbrightness=%d\neq_preset=%d\nshow_years=%d\nshow_ratings=%d\n",
             g_vol_step, g_seek_sec, g_use_ipod_db, g_screen_timeout_sec, g_safe_vol_enabled, g_wp_album_art, g_hold_enabled, g_screen_off_media_keys,
-            g_lang, g_brightness, g_eq_preset);
+            g_lang, g_brightness, g_eq_preset, g_show_years, g_show_ratings);
     fclose(f);
     sync();
 }
@@ -1601,6 +1619,15 @@ static void format_clock(char *buf, size_t len)
         snprintf(buf, len, "%d:%02d %s", h12, tm->tm_min, pm ? "PM" : "AM");
 }
 
+static void format_count(char *buf, size_t sz, int n,
+                         const char *sg_en, const char *pl_en, const char *ko_fmt)
+{
+    if (g_lang == 1)
+        snprintf(buf, sz, ko_fmt, n);
+    else
+        snprintf(buf, sz, "%d %s", n, (n == 1) ? sg_en : pl_en);
+}
+
 static void format_mmss(uint32_t ms, char *buf, size_t len)
 {
     uint32_t sec = ms / 1000;
@@ -1679,7 +1706,9 @@ static int cmp_ipod_group_name(const void *a, const void *b)
     return strcasecmp(ga->name, gb->name);
 }
 
-static bool track_matches_album_filter(const struct ipod_track *tr)
+static bool track_matches_fav_rating_cat(int track_idx, int cat);
+
+static bool track_matches_album_filter(int track_idx, const struct ipod_track *tr)
 {
     if (g_artist_album_mode == 1) {
         const char *g = (tr->genre && tr->genre[0]) ? tr->genre : "Unknown Genre";
@@ -1688,11 +1717,14 @@ static bool track_matches_album_filter(const struct ipod_track *tr)
     if (g_artist_album_mode == 2) {
         return tr->year == g_artist_album_year;
     }
+    if (g_artist_album_mode == 3) {
+        return track_matches_fav_rating_cat(track_idx, g_artist_album_rating);
+    }
     const char *a = tr->artist[0] ? tr->artist : "Unknown Artist";
     return strcasecmp(a, g_artist_album_artist) == 0;
 }
 
-static bool build_filtered_album_list(int mode, const char *label, uint16_t year)
+static bool build_filtered_album_list(int mode, const char *label, uint16_t year, int rating_cat)
 {
     free(g_artist_album_groups);
     g_artist_album_groups = NULL;
@@ -1700,6 +1732,7 @@ static bool build_filtered_album_list(int mode, const char *label, uint16_t year
     g_artist_album_cap = 0;
     g_artist_album_mode = mode;
     g_artist_album_year = year;
+    g_artist_album_rating = rating_cat;
     snprintf(g_artist_album_artist, sizeof(g_artist_album_artist), "%s", label);
 
     if (g_db.album_count <= 0) return true;
@@ -1711,7 +1744,7 @@ static bool build_filtered_album_list(int mode, const char *label, uint16_t year
 
     for (int i = 0; i < g_db.track_count; i++) {
         const struct ipod_track *tr = &g_db.tracks[i];
-        if (!track_matches_album_filter(tr)) continue;
+        if (!track_matches_album_filter(i, tr)) continue;
 
         const char *album_name = tr->album[0] ? tr->album : "Unknown Album";
         int album_idx = find_album_group_index(album_name);
@@ -1750,7 +1783,36 @@ static bool build_filtered_album_list(int mode, const char *label, uint16_t year
 
 static bool build_artist_album_list(const char *artist_name)
 {
-    return build_filtered_album_list(0, artist_name, 0);
+    return build_filtered_album_list(0, artist_name, 0, 0);
+}
+
+static void build_cat_artists(int mode, const char *label, uint16_t year, int rating_cat)
+{
+    g_cat_mode = mode;
+    g_cat_year = year;
+    g_cat_rating = rating_cat;
+    snprintf(g_cat_label, sizeof(g_cat_label), "%s", label);
+    g_cat_artist_count = 0;
+    g_artist_album_mode = mode;
+    g_artist_album_year = year;
+    g_artist_album_rating = rating_cat;
+    snprintf(g_artist_album_artist, sizeof(g_artist_album_artist), "%s", label);
+
+    for (int i = 0; i < g_db.track_count; i++) {
+        const struct ipod_track *tr = &g_db.tracks[i];
+        if (!track_matches_album_filter(i, tr)) continue;
+        const char *a = tr->artist[0] ? tr->artist : "Unknown Artist";
+        bool dup = false;
+        for (int j = 0; j < g_cat_artist_count; j++) {
+            if (strcasecmp(g_cat_artists[j], a) == 0) { dup = true; break; }
+        }
+        if (!dup && g_cat_artist_count < 256) {
+            snprintf(g_cat_artists[g_cat_artist_count], sizeof(g_cat_artists[0]), "%s", a);
+            g_cat_artist_count++;
+        }
+    }
+    if (g_cat_artist_count > 1)
+        qsort(g_cat_artists, (size_t)g_cat_artist_count, sizeof(g_cat_artists[0]), cmp_cat_artist);
 }
 
 static void open_artist_album_tracks(const char *album_name)
@@ -1951,7 +2013,7 @@ static void render_usb_screen(void)
     gfx_fill_vgrad(0, 0, UI_W, 29, 0xFF4B5058U, 0xFF1B1E23U);
     gfx_fill_rect(0, 29, UI_W, 1, 0xFF050608U);
     gfx_draw_text(10, 2, "iPod", 24.5f, UI_FONT_SEMIBOLD, 0xFFF2F4F7U);
-    gfx_draw_battery_icon(UI_W - 46, 5, g_cached_bat_pct, g_cached_bat_chg, 0);
+    gfx_draw_battery_icon_mono(UI_W - 46, 5, g_cached_bat_pct, g_cached_bat_chg, 0xFFFFFFFFU);
 
     /* Glossy orange disc with 30-pin dock connector (148x148 centered at y=150) */
     gfx_draw_bitmap("usb_disc", (UI_W - 148) / 2, 76);
@@ -2071,7 +2133,7 @@ static void render_home(const struct player_status *st, int ox)
         gfx_draw_icon("film", rx + (rw - 110) / 2, 92, 110, 0xFFFFFFFFU);
         int vc = videos_count();
         char vbuf[40];
-        if (vc > 0) snprintf(vbuf, sizeof(vbuf), TR("%d Videos", "동영상 %d개"), vc);
+        if (vc > 0) format_count(vbuf, sizeof(vbuf), vc, "Video", "Videos", "동영상 %d개");
         else snprintf(vbuf, sizeof(vbuf), "%s", TR("No Videos", "동영상 없음"));
         int vw = gfx_text_width(vbuf, 28.0f, UI_FONT_SEMIBOLD);
         gfx_draw_text(rx_c - vw / 2, 248, vbuf, 28.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
@@ -2081,7 +2143,7 @@ static void render_home(const struct player_status *st, int ox)
         gfx_draw_bitmap("photos_pane", rx + (rw - 195) / 2, 68);
         int pc = photos_count();
         char pbuf[40];
-        if (pc > 0) snprintf(pbuf, sizeof(pbuf), TR("%d Photos", "사진 %d장"), pc);
+        if (pc > 0) format_count(pbuf, sizeof(pbuf), pc, "Photo", "Photos", "사진 %d장");
         else snprintf(pbuf, sizeof(pbuf), "%s", TR("No Photos", "사진 없음"));
         int pw = gfx_text_width(pbuf, 32.0f, UI_FONT_SEMIBOLD);
         gfx_draw_text(rx_c - pw / 2, 252, pbuf, 32.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
@@ -2323,7 +2385,23 @@ static void render_coverflow(const struct player_status *st, int ox)
  * Full-Width Lists (Songs / Artists / Albums / Playlists / Queue / Settings / BT Submenus)
  * ========================================================================= */
 #define NUM_SETTINGS_ITEMS  11
-#define NUM_ADVANCED_ITEMS  9
+#define NUM_ADVANCED_ITEMS  11
+
+static int pear_music_menu_items(int ids[10])
+{
+    int n = 0;
+    ids[n++] = 0; /* Cover Flow */
+    ids[n++] = 1; /* Playlists */
+    ids[n++] = 2; /* Artists */
+    ids[n++] = 3; /* Albums */
+    ids[n++] = 4; /* Songs */
+    ids[n++] = 5; /* Genres */
+    if (g_show_years) ids[n++] = 6; /* Years */
+    ids[n++] = 7; /* Audiobooks */
+    if (g_show_ratings) ids[n++] = 8; /* Ratings */
+    ids[n++] = 9; /* Search */
+    return n;
+}
 #define NUM_BT_MENU_ITEMS   5
 
 #define NUM_FAV_RATING_ITEMS 6
@@ -2394,12 +2472,13 @@ static int current_list_count(void)
     }
     if (g_screen == SCR_SETTINGS) return NUM_SETTINGS_ITEMS;
     if (g_screen == SCR_SETUP_LANG) return 2;
-    if (g_screen == SCR_MUSIC_MENU) return 10;
+    if (g_screen == SCR_MUSIC_MENU) { int ids[10]; return pear_music_menu_items(ids); }
     if (g_screen == SCR_EQ) return PEAR_EQ_COUNT;
     if (g_screen == SCR_EXTRAS) return 6;
     if (g_screen == SCR_BOOKS) return g_book_count;
     if (g_screen == SCR_GENRES) return g_genre_count;
     if (g_screen == SCR_YEARS) return g_year_count;
+    if (g_screen == SCR_CAT_ARTISTS) return 1 + g_cat_artist_count;
     if (g_screen == SCR_SMART_MIXES) return g_smart_mix_count;
     if (g_screen == SCR_HISTORY) return 1;
     if (g_screen == SCR_THEMES) return g_theme_count + 3;
@@ -2435,6 +2514,7 @@ static void render_list_screen(const struct player_status *st, int ox)
     else if (g_screen == SCR_BOOKS) { hdr = TR("Books", "전자책"); ico = "book-open"; }
     else if (g_screen == SCR_GENRES) { hdr = TR("Genres", "장르"); ico = "music"; }
     else if (g_screen == SCR_YEARS) { hdr = TR("Years", "연도"); ico = "calendar"; }
+    else if (g_screen == SCR_CAT_ARTISTS) { hdr = g_cat_label; ico = "music"; }
     else if (g_screen == SCR_SMART_MIXES) { hdr = TR("Smart Mixes", "스마트 믹스"); ico = "sparkles"; }
     else if (g_screen == SCR_HISTORY) { hdr = TR("Listening History", "재생 기록"); ico = "clock"; }
     else if (g_screen == SCR_THEMES)   { hdr = TR("Themes", "테마"); ico = "images"; }
@@ -2477,7 +2557,7 @@ static void render_list_screen(const struct player_status *st, int ox)
                         g_screen == SCR_QUEUE ||
                         g_screen == SCR_ALBUMS || g_screen == SCR_ARTIST_ALBUMS ||
                         g_screen == SCR_PLAYLISTS || g_screen == SCR_FAV_RATINGS || g_screen == SCR_VIDEOS ||
-                        g_screen == SCR_SMART_MIXES ||
+                        g_screen == SCR_GENRES || g_screen == SCR_SMART_MIXES ||
                         g_screen == SCR_BT_PAIRED || g_screen == SCR_BT_NEW || g_screen == SCR_BT_FORGET);
     bool has_search_top = (g_screen == SCR_FILTERED_SONGS && g_filter_is_search);
     /* Exact zero-peek geometry:
@@ -2541,50 +2621,54 @@ static void render_list_screen(const struct player_status *st, int ox)
                         char tnum[16];
                         snprintf(tnum, sizeof(tnum), "%u", (unsigned)tr->track_num);
                         int nw = gfx_text_width(tnum, 24.0f, UI_FONT_SEMIBOLD);
-                        gfx_draw_text(x + 8 + (32 - nw) / 2, y + 6, tnum, 24.0f, UI_FONT_SEMIBOLD,
-                                      is_cur ? COL_SUCCESS : fg);
+                        gfx_draw_text(x + 8 + (32 - nw) / 2, y + 6, tnum, 24.0f, UI_FONT_SEMIBOLD, fg);
                     }
                     text_x = x + 48;
                 }
-                int right_pad = 78;
+                int right_pad = is_cur ? 96 : 78;
                 int text_w = w - (text_x - x) - right_pad;
                 gfx_draw_text_ellipsize(text_x, y + 1, text_w, tr->title, 32.0f, UI_FONT_SEMIBOLD, fg);
+                if (is_cur) {
+                    gfx_draw_bitmap_tinted("volume_left", x + w - 30, y + (row_h - 24) / 2, fg);
+                }
                 if (tr->duration_ms > 0) {
                     char dstr[16];
                     format_mmss(tr->duration_ms, dstr, sizeof(dstr));
                     int dw = gfx_text_width(dstr, 21.0f, UI_FONT_SEMIBOLD);
-                    gfx_draw_text(x + w - 16 - dw, y + 7, dstr, 21.0f, UI_FONT_SEMIBOLD, sub_fg);
+                    gfx_draw_text(x + w - (is_cur ? 40 : 16) - dw, y + 7, dstr, 21.0f, UI_FONT_SEMIBOLD, sub_fg);
                 }
             } else {
-                const struct art_bitmap *art = album_art_get_for_track(tr);
-                if (art) {
-                    gfx_blit_rgb565_squircle(x, y, row_h, row_h, 0, art->rgb565, art->w, art->h);
-                    text_x = x + row_h + 12;
-                } else {
-                    text_x = x + 14;
-                }
-                int right_pad = 84;
+                text_x = x + 14;
+                int right_pad = is_cur ? 106 : 84;
                 int text_w = w - (text_x - x) - right_pad;
                 gfx_draw_text_ellipsize(text_x, y + 10, text_w, tr->title, 32.0f, UI_FONT_SEMIBOLD, fg);
                 gfx_draw_text_ellipsize(text_x, y + 48, text_w, tr->artist, 24.0f, UI_FONT_REGULAR, sub_fg);
+                if (is_cur) {
+                    gfx_draw_bitmap_tinted("volume_left", x + w - 30, y + (row_h - 24) / 2, fg);
+                }
                 if (tr->duration_ms > 0) {
                     char dstr[16];
                     format_mmss(tr->duration_ms, dstr, sizeof(dstr));
                     int dw = gfx_text_width(dstr, 21.0f, UI_FONT_SEMIBOLD);
-                    gfx_draw_text(x + w - 18 - dw, y + 29, dstr, 21.0f, UI_FONT_SEMIBOLD, sub_fg);
+                    gfx_draw_text(x + w - (is_cur ? 40 : 18) - dw, y + 29, dstr, 21.0f, UI_FONT_SEMIBOLD, sub_fg);
                 }
             }
             }
         } else if (g_screen == SCR_ARTISTS) {
             uint32_t fg = sel ? COL_SEL_TEXT : COL_TEXT;
             const struct ipod_group *g = &g_db.artists[idx];
-            gfx_draw_text_ellipsize(x + 12, y + 1, w - 40, g->name, 32.0f, UI_FONT_SEMIBOLD, fg);
+            bool is_cur = (st && st->has_track && st->track_idx >= 0 && st->track_idx < g_db.track_count &&
+                           strcasecmp(g_db.tracks[st->track_idx].artist[0] ? g_db.tracks[st->track_idx].artist : "Unknown Artist", g->name) == 0);
+            gfx_draw_text_ellipsize(x + 12, y + 1, w - (is_cur ? 62 : 40), g->name, 32.0f, UI_FONT_SEMIBOLD, fg);
+            if (is_cur) gfx_draw_bitmap_tinted("volume_left", x + w - (sel ? 48 : 30), y + (row_h - 24) / 2, fg);
             if (sel) gfx_draw_ipod_chevron(x + w - 20, y + 9, 0xFFFFFFFFU);
         } else if (g_screen == SCR_ALBUMS || g_screen == SCR_ARTIST_ALBUMS) {
             uint32_t fg = sel ? COL_SEL_TEXT : COL_TEXT;
             uint32_t sub_fg = sel ? COL_SEL_TEXT : COL_TEXT_DIM;
             const struct ipod_group *g = g_screen == SCR_ARTIST_ALBUMS
                 ? &g_artist_album_groups[idx] : &g_db.albums[idx];
+            bool is_cur = (st && st->has_track && st->track_idx >= 0 && st->track_idx < g_db.track_count &&
+                           strcasecmp(g_db.tracks[st->track_idx].album[0] ? g_db.tracks[st->track_idx].album : "Unknown Album", g->name) == 0);
             int text_x = x + 14;
             char sub[96] = "";
             if ((g_screen == SCR_ALBUMS || g_screen == SCR_ARTIST_ALBUMS) &&
@@ -2598,11 +2682,12 @@ static void render_list_screen(const struct player_status *st, int ox)
                 if (ft->artist[0])
                     snprintf(sub, sizeof(sub), "%s", ft->artist);
             }
-            int text_w = w - (text_x - x) - 34;
+            int text_w = w - (text_x - x) - (is_cur ? 56 : 34);
             gfx_draw_text_ellipsize(text_x, y + 10, text_w, g->name, 32.0f, UI_FONT_SEMIBOLD, fg);
             if (!sub[0])
-                snprintf(sub, sizeof(sub), TR_ID(STR_N_SONGS), g->track_count);
+                format_count(sub, sizeof(sub), g->track_count, "Song", "Songs", "%d곡");
             gfx_draw_text_ellipsize(text_x, y + 48, text_w, sub, 24.0f, UI_FONT_REGULAR, sub_fg);
+            if (is_cur) gfx_draw_bitmap_tinted("volume_left", x + w - (sel ? 50 : 30), y + (row_h - 24) / 2, fg);
             if (sel) gfx_draw_ipod_chevron(x + w - 22, y + (row_h - 17) / 2, 0xFFFFFFFFU);
         } else if (g_screen == SCR_PLAYLISTS) {
             uint32_t fg = sel ? COL_SEL_TEXT : COL_TEXT;
@@ -2610,7 +2695,7 @@ static void render_list_screen(const struct player_status *st, int ox)
             const struct ipod_playlist *pl = &g_db.playlists[idx];
             gfx_draw_text_ellipsize(x + 14, y + 10, w - 48, pl->name, 32.0f, UI_FONT_SEMIBOLD, fg);
             char sub[32];
-            snprintf(sub, sizeof(sub), TR_ID(STR_N_SONGS), pl->track_count);
+            format_count(sub, sizeof(sub), pl->track_count, "Song", "Songs", "%d곡");
             gfx_draw_text(x + 14, y + 48, sub, 24.0f, UI_FONT_REGULAR, sub_fg);
             if (sel) gfx_draw_ipod_chevron(x + w - 22, y + (row_h - 17) / 2, 0xFFFFFFFFU);
         } else if (g_screen == SCR_FAV_RATINGS) {
@@ -2618,7 +2703,7 @@ static void render_list_screen(const struct player_status *st, int ox)
             uint32_t sub_fg = sel ? COL_SEL_TEXT : COL_TEXT_DIM;
             gfx_draw_text_ellipsize(x + 14, y + 10, w - 48, fav_rating_cat_label(idx), 32.0f, UI_FONT_SEMIBOLD, fg);
             char sub[32];
-            snprintf(sub, sizeof(sub), TR_ID(STR_N_SONGS), count_fav_rating_cat(idx));
+            format_count(sub, sizeof(sub), count_fav_rating_cat(idx), "Song", "Songs", "%d곡");
             gfx_draw_text(x + 14, y + 48, sub, 24.0f, UI_FONT_REGULAR, sub_fg);
             if (sel) gfx_draw_ipod_chevron(x + w - 22, y + (row_h - 17) / 2, 0xFFFFFFFFU);
         } else if (g_screen == SCR_VIDEOS) {
@@ -2626,10 +2711,30 @@ static void render_list_screen(const struct player_status *st, int ox)
             uint32_t sub_fg = sel ? COL_SEL_TEXT : COL_TEXT_DIM;
             const struct video_item *vi = videos_get(idx);
             if (vi) {
-                gfx_draw_icon("film", x + 14, y + 14, 22, fg);
-                gfx_draw_text_ellipsize(x + 44, y + 3, w - 104, vi->title, 22.0f, UI_FONT_SEMIBOLD, fg);
+                struct ipod_track vt;
+                memset(&vt, 0, sizeof(vt));
+                vt.fs_path = vi->path;
+                vt.rb_path = vi->rb_path;
+                vt.artist = "";
+                vt.album = "";
+                const struct art_bitmap *vthumb = album_art_get_for_track(&vt);
+                if (vthumb) {
+                    gfx_blit_rgb565_squircle(x, y, row_h, row_h, 0, vthumb->rgb565, vthumb->w, vthumb->h);
+                } else {
+                    gfx_fill_rect(x, y, row_h, row_h, 0xFF101010U);
+                    gfx_draw_icon("film", x + (row_h - 28) / 2, y + (row_h - 28) / 2, 28, 0xFF707478U);
+                }
+                int text_x = x + row_h + 12;
+                int text_w = w - (text_x - x) - 34;
+                gfx_draw_text_ellipsize(text_x, y + 10, text_w, vi->title, 32.0f, UI_FONT_SEMIBOLD, fg);
                 char sub[128] = "";
-                if (vi->category == VID_CAT_TVSHOW && vi->tv_show[0]) {
+                if (vi->duration_ms > 0) {
+                    uint32_t sec = vi->duration_ms / 1000;
+                    if (sec >= 3600)
+                        snprintf(sub, sizeof(sub), "%u:%02u:%02u", sec / 3600, (sec % 3600) / 60, sec % 60);
+                    else
+                        format_mmss(vi->duration_ms, sub, sizeof(sub));
+                } else if (vi->category == VID_CAT_TVSHOW && vi->tv_show[0]) {
                     if (vi->season > 0 || vi->episode > 0)
                         snprintf(sub, sizeof(sub), "%s  S%02dE%02d", vi->tv_show, vi->season, vi->episode);
                     else
@@ -2641,19 +2746,8 @@ static void render_list_screen(const struct player_status *st, int ox)
                 } else {
                     snprintf(sub, sizeof(sub), "%s", TR_ID(STR_VIDEOS));
                 }
-                if (vi->duration_ms > 0) {
-                    char dur[24];
-                    format_mmss(vi->duration_ms, dur, sizeof(dur));
-                    size_t sl = strlen(sub);
-                    snprintf(sub + sl, sizeof(sub) - sl, "  •  %s", dur);
-                }
-                gfx_draw_text_ellipsize(x + 44, y + 29, w - 104, sub, 15.5f, UI_FONT_REGULAR, sub_fg);
-                if (sel && g_inni_theme.loaded && g_inni_theme.item_arrow_img.argb) {
-                    gfx_blit_argb_scaled(x + w - 54, y + (row_h - 36) / 2, 36, 36,
-                                         g_inni_theme.item_arrow_img.argb,
-                                         g_inni_theme.item_arrow_img.w,
-                                         g_inni_theme.item_arrow_img.h);
-                }
+                gfx_draw_text_ellipsize(text_x, y + 48, text_w, sub, 24.0f, UI_FONT_REGULAR, sub_fg);
+                if (sel) gfx_draw_ipod_chevron(x + w - 22, y + (row_h - 17) / 2, 0xFFFFFFFFU);
             }
         } else if (g_screen == SCR_BT_PAIRED || g_screen == SCR_BT_NEW || g_screen == SCR_BT_FORGET) {
             const struct y1_bt_device *dev = &g_bt_devs[idx];
@@ -2701,8 +2795,11 @@ static void render_list_screen(const struct player_status *st, int ox)
                 "커버 플로우", "재생목록", "아티스트", "앨범", "노래",
                 "장르", "연도", "오디오북", "별점", "검색"
             };
+            int ids[10];
+            int mc = pear_music_menu_items(ids);
+            int mid = (idx >= 0 && idx < mc) ? ids[idx] : 0;
             uint32_t fg = sel ? 0xFFFFFFFFU : 0xFF000000U;
-            gfx_draw_text_ellipsize(x + 10, y + 1, w - 34, TR(m_en[idx], m_ko[idx]),
+            gfx_draw_text_ellipsize(x + 10, y + 1, w - 34, TR(m_en[mid], m_ko[mid]),
                                     32.0f, UI_FONT_SEMIBOLD, fg);
             if (sel) gfx_draw_ipod_chevron(x + w - 19, y + 9, 0xFFFFFFFFU);
         } else if (g_screen == SCR_SETUP_LANG) {
@@ -2741,17 +2838,40 @@ static void render_list_screen(const struct player_status *st, int ox)
             if (sel) gfx_draw_ipod_chevron(x + w - 19, y + 9, 0xFFFFFFFFU);
         } else if (g_screen == SCR_GENRES) {
             uint32_t fg = sel ? 0xFFFFFFFFU : 0xFF000000U;
+            uint32_t sub_fg = sel ? 0xFFFFFFFFU : COL_TEXT_DIM;
+            bool is_cur = (st && st->has_track && st->track_idx >= 0 && st->track_idx < g_db.track_count &&
+                           strcasecmp((g_db.tracks[st->track_idx].genre && g_db.tracks[st->track_idx].genre[0])
+                                          ? g_db.tracks[st->track_idx].genre : "Unknown Genre",
+                                      g_genres[idx].name) == 0);
             gfx_set_marquee_active(sel);
-            gfx_draw_text_ellipsize(x + 10, y + 1, w - 34, g_genres[idx].name,
+            gfx_draw_text_ellipsize(x + 14, y + 10, w - (is_cur ? 70 : 48), g_genres[idx].name,
                                     32.0f, UI_FONT_SEMIBOLD, fg);
             gfx_set_marquee_active(false);
-            if (sel) gfx_draw_ipod_chevron(x + w - 19, y + 9, 0xFFFFFFFFU);
+            char sub[32];
+            format_count(sub, sizeof(sub), g_genres[idx].track_count, "Song", "Songs", "%d곡");
+            gfx_draw_text(x + 14, y + 48, sub, 24.0f, UI_FONT_REGULAR, sub_fg);
+            if (is_cur) gfx_draw_bitmap_tinted("volume_left", x + w - (sel ? 50 : 30), y + (row_h - 24) / 2, fg);
+            if (sel) gfx_draw_ipod_chevron(x + w - 22, y + (row_h - 17) / 2, 0xFFFFFFFFU);
         } else if (g_screen == SCR_YEARS) {
             uint32_t fg = sel ? 0xFFFFFFFFU : 0xFF000000U;
+            bool is_cur = (st && st->has_track && st->track_idx >= 0 && st->track_idx < g_db.track_count &&
+                           g_db.tracks[st->track_idx].year == g_years[idx].year);
             gfx_set_marquee_active(sel);
-            gfx_draw_text_ellipsize(x + 10, y + 1, w - 34, g_years[idx].label,
+            gfx_draw_text_ellipsize(x + 10, y + 1, w - (is_cur ? 58 : 34), g_years[idx].label,
                                     32.0f, UI_FONT_SEMIBOLD, fg);
             gfx_set_marquee_active(false);
+            if (is_cur) gfx_draw_bitmap_tinted("volume_left", x + w - (sel ? 48 : 30), y + (row_h - 24) / 2, fg);
+            if (sel) gfx_draw_ipod_chevron(x + w - 19, y + 9, 0xFFFFFFFFU);
+        } else if (g_screen == SCR_CAT_ARTISTS) {
+            uint32_t fg = sel ? 0xFFFFFFFFU : 0xFF000000U;
+            const char *lbl = (idx == 0) ? TR("All Albums", "모든 앨범") : g_cat_artists[idx - 1];
+            bool is_cur = (idx > 0 && st && st->has_track && st->track_idx >= 0 && st->track_idx < g_db.track_count &&
+                           strcasecmp(g_db.tracks[st->track_idx].artist[0] ? g_db.tracks[st->track_idx].artist : "Unknown Artist", lbl) == 0);
+            gfx_set_marquee_active(sel);
+            gfx_draw_text_ellipsize(x + 10, y + 1, w - (is_cur ? 58 : 34), lbl,
+                                    32.0f, UI_FONT_SEMIBOLD, fg);
+            gfx_set_marquee_active(false);
+            if (is_cur) gfx_draw_bitmap_tinted("volume_left", x + w - (sel ? 48 : 30), y + (row_h - 24) / 2, fg);
             if (sel) gfx_draw_ipod_chevron(x + w - 19, y + 9, 0xFFFFFFFFU);
         } else if (g_screen == SCR_SMART_MIXES) {
             const struct pear_smart_mix *m = &g_smart_mixes[idx];
@@ -2904,6 +3024,16 @@ static void render_list_screen(const struct player_status *st, int ox)
                         lbl = TR("Hold Mode", "홀드 모드");
                         snprintf(val, sizeof(val), "%s", g_hold_enabled ? TR("On", "켜짐") : TR("Off", "꺼짐"));
                         sico = "lock";
+                        break;
+                    case 9:
+                        lbl = TR("Show Years", "연도 표시");
+                        is_toggle = true; toggle_val = (g_show_years != 0);
+                        sico = "calendar";
+                        break;
+                    case 10:
+                        lbl = TR("Show Ratings", "별점 표시");
+                        is_toggle = true; toggle_val = (g_show_ratings != 0);
+                        sico = "heart";
                         break;
                 }
             }
@@ -3286,27 +3416,27 @@ static void render_now_playing(const struct player_status *st, int ox)
             gfx_draw_bitmap("shuffle_icon", 442 + ox, mode_y);
         }
 
-        /* Metadata column (8px closer to album art, moved up 4px, uniform spacing) */
+        /* Metadata column */
         int tx = 240 + ox, tw = 226;
         gfx_set_text_shadow(false);
-        gfx_draw_text_ellipsize(tx, 80, tw, tr->title, 34.0f, UI_FONT_SEMIBOLD, 0xFF000000U);
-        gfx_draw_text_ellipsize(tx, 116, tw, tr->artist[0] ? tr->artist : TR("Unknown Artist", "알 수 없는 아티스트"), 28.0f, UI_FONT_SEMIBOLD, 0xFF393C39U);
-        gfx_draw_text_ellipsize(tx, 144, tw, tr->album[0] ? tr->album : TR("Unknown Album", "알 수 없는 앨범"), 28.0f, UI_FONT_SEMIBOLD, 0xFF393C39U);
+        gfx_draw_text_ellipsize(tx, 94, tw, tr->title, 34.0f, UI_FONT_SEMIBOLD, 0xFF000000U);
+        gfx_draw_text_ellipsize(tx, 130, tw, tr->artist[0] ? tr->artist : TR("Unknown Artist", "알 수 없는 아티스트"), 28.0f, UI_FONT_SEMIBOLD, 0xFF393C39U);
+        gfx_draw_text_ellipsize(tx, 158, tw, tr->album[0] ? tr->album : TR("Unknown Album", "알 수 없는 앨범"), 28.0f, UI_FONT_SEMIBOLD, 0xFF393C39U);
 
         /* Small rating stars bitmap (#525552) beside cover */
         int rating_10 = (tr->rating + 5) / 10; /* 0..10 half-stars */
         if (rating_10 > 0)
-            gfx_draw_ipod_stars(tx, 174, rating_10, false);
+            gfx_draw_ipod_stars(tx, 188, rating_10, false);
 
         char cnt[40];
         if (g_lang == 1)
             snprintf(cnt, sizeof(cnt), "%d 중 %d", st->queue_len, st->queue_pos + 1);
         else
             snprintf(cnt, sizeof(cnt), "%d of %d", st->queue_pos + 1, st->queue_len);
-        gfx_draw_text(tx, 196, cnt, 26.0f, UI_FONT_SEMIBOLD, 0xFF393C39U);
+        gfx_draw_text(tx, 210, cnt, 26.0f, UI_FONT_SEMIBOLD, 0xFF393C39U);
 
         if (st->ab_state > 0)
-            gfx_draw_text(tx, 226, (st->ab_state == 1) ? "A- Loop" : "A-B Loop", 20.0f, UI_FONT_SEMIBOLD, 0xFF3186D6U);
+            gfx_draw_text(tx, 240, (st->ab_state == 1) ? "A- Loop" : "A-B Loop", 20.0f, UI_FONT_SEMIBOLD, 0xFF3186D6U);
     }
 
     /* Classic 7G Bottom Strip (y = 308): 230ms left-push between Progress / Scrubber / Rating / Shuffle / Repeat */
@@ -3507,7 +3637,7 @@ static void render_settings_modals(const struct player_status *st, int kind, flo
         gfx_fill_vgrad(0, 0, UI_W, 29, 0xFF5A6878U, 0xFF28323EU);
         gfx_fill_rect(0, 29, UI_W, 1, 0xFF141A22U);
         gfx_draw_text(10, 4, TR_ID(STR_BRIGHTNESS), 21.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
-        gfx_draw_battery_icon(UI_W - 46, 5, g_cached_bat_pct, g_cached_bat_chg, 0);
+        gfx_draw_battery_icon_mono(UI_W - 46, 5, g_cached_bat_pct, g_cached_bat_chg, 0xFFFFFFFFU);
 
         char vbuf[24];
         snprintf(vbuf, sizeof(vbuf), "%d%%", g_brightness);
@@ -4018,60 +4148,73 @@ static void execute_playlist_pick(void)
 
 static void render_photos_grid(const struct player_status *st, int ox)
 {
-    draw_header(TR_ID(STR_PHOTOS), "images", st);
+    (void)st;
+    gfx_reset_clip();
+    gfx_fill_rect(ox, 0, UI_W, UI_H, 0xFF000000U);
+    gfx_fill_vgrad(ox, 0, UI_W, 30, 0xFF3E4652U, 0xFF1E242CU);
+    const char *ptitle = TR("All Photos", "모든 사진");
+    int ptw = gfx_text_width(ptitle, 22.0f, UI_FONT_SEMIBOLD);
+    gfx_draw_text((UI_W - ptw) / 2 + ox, 3, ptitle, 22.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
+    gfx_draw_battery_icon_mono(UI_W - 46 + ox, 5, g_cached_bat_pct, g_cached_bat_chg, 0xFFFFFFFFU);
     int total = photos_count();
+    /* Sub-header bar: "N Photos" on left, selected filename on right */
+    gfx_fill_rect(ox, 30, UI_W, 30, 0xFF282E36U);
+    char pcnt[40];
+    format_count(pcnt, sizeof(pcnt), total, "Photo", "Photos", "사진 %d장");
+    gfx_draw_text(10 + ox, 34, pcnt, 20.0f, UI_FONT_REGULAR, 0xFFD8DEE8U);
+    const struct photo_item *cur_pi = (total > 0) ? photos_get(g_list_sel) : NULL;
+    if (cur_pi && cur_pi->name[0]) {
+        int nw = gfx_text_width(cur_pi->name, 20.0f, UI_FONT_REGULAR);
+        if (nw > 260) nw = 260;
+        gfx_draw_text_ellipsize(UI_W - 10 - nw + ox, 34, 260, cur_pi->name, 20.0f, UI_FONT_REGULAR, 0xFFD8DEE8U);
+    }
     if (total == 0) {
-        gfx_fill_round_rect(24 + ox, 110, UI_W - 48, 120, 34, COL_SURFACE);
         const char *msg = TR_ID(STR_NO_PHOTOS_IN_PHOTOS);
         int mw = gfx_text_width(msg, 23.0f, UI_FONT_SEMIBOLD);
-        gfx_draw_text((UI_W - mw) / 2 + ox, 154, msg, 23.0f, UI_FONT_SEMIBOLD, COL_TEXT_DIM);
+        gfx_draw_text((UI_W - mw) / 2 + ox, 170, msg, 23.0f, UI_FONT_SEMIBOLD, 0xFF9AA2ACU);
         return;
     }
 
-    int cols = 3, visible_rows = 2;
+    int cols = 5, visible_rows = 3;
     int total_rows = (total + cols - 1) / cols;
     int sel_row = g_list_sel / cols;
     if (sel_row < g_list_scroll) g_list_scroll = sel_row;
     if (sel_row >= g_list_scroll + visible_rows) g_list_scroll = sel_row - visible_rows + 1;
     if (g_list_scroll < 0) g_list_scroll = 0;
 
-    int cw = 142, ch = 138, gap_x = 8, gap_y = 8;
-    int top_y = 62, left_x = 12 + ox;
-    int step_y = ch + gap_y;
+    int cw = 96, ch = 100;
+    int top_y = 60, left_x = ox;
 
-    gfx_set_clip_y(60, UI_H - 4);
-    int first_row = (int)floorf(g_list_scroll_anim) - 1;
-    if (first_row < 0) first_row = 0;
+    gfx_set_clip_y(60, UI_H);
+    int first_row = g_list_scroll;
     int first_idx = first_row * cols;
-    int last_idx = (first_row + visible_rows + 3) * cols;
+    int last_idx = (first_row + visible_rows) * cols;
     if (last_idx > total) last_idx = total;
-    uint64_t tnow = now_ms();
     for (int i = first_idx; i < last_idx; i++) {
         int r = i / cols;
         int c = i % cols;
-        int x = left_x + c * (cw + gap_x);
-        int y = top_y + (int)roundf(((float)r - g_list_scroll_anim) * (float)step_y);
-        if (y + ch < 60 || y > UI_H) continue;
+        int x = left_x + c * cw;
+        int y = top_y + (r - g_list_scroll) * ch;
         bool sel = (i == g_list_sel);
-        float t = item_pill_get(SCR_PHOTOS, i, sel, tnow);
-        int cr = (int)roundf(24.0f + t * 10.0f);
-        uint32_t bg = lerp_argb(COL_SURFACE, COL_SEL_BG, t);
-        gfx_fill_round_rect(x, y, cw, ch, cr, bg);
-        if (sel) gfx_stroke_round_rect(x, y, cw, ch, cr, 2, COL_BORDER_HI);
 
         const struct photo_bitmap *tb = photos_get_thumb(i);
         if (tb && tb->rgb565) {
-            gfx_blit_rgb565_squircle(x + 5, y + 6, 132, 92, 18, tb->rgb565, tb->w, tb->h);
+            gfx_blit_rgb565_squircle(x + 2, y + 2, cw - 4, ch - 4, 0, tb->rgb565, tb->w, tb->h);
         } else {
-            gfx_fill_round_rect(x + 5, y + 6, 132, 92, 18, COL_SURFACE_HI);
-            gfx_draw_icon("images", x + 53, y + 34, 36, COL_TEXT_DIM);
+            gfx_fill_rect(x + 2, y + 2, cw - 4, ch - 4, 0xFF1A1E24U);
+            gfx_draw_icon("images", x + (cw - 28) / 2, y + (ch - 28) / 2, 28, 0xFF6A727EU);
         }
-        const struct photo_item *pi = photos_get(i);
-        uint32_t fg = sel ? COL_SEL_TEXT : COL_TEXT;
-        gfx_draw_text_ellipsize(x + 8, y + 106, cw - 16, pi ? pi->name : "", 18.0f, UI_FONT_SEMIBOLD, fg);
+        if (sel) {
+            /* Authentic iPod Classic bright yellow selection frame */
+            uint32_t yc = 0xFFF4D058U;
+            gfx_fill_rect(x + 1, y + 1, cw - 2, 3, yc);
+            gfx_fill_rect(x + 1, y + ch - 4, cw - 2, 3, yc);
+            gfx_fill_rect(x + 1, y + 1, 3, ch - 2, yc);
+            gfx_fill_rect(x + cw - 4, y + 1, 3, ch - 2, yc);
+        }
     }
     gfx_reset_clip();
-    gfx_draw_scrollbar(UI_W - 6, top_y, visible_rows * step_y - gap_y, g_list_scroll_anim, visible_rows, total_rows);
+    (void)total_rows;
 }
 
 static void render_photo_view(void)
@@ -4120,39 +4263,40 @@ static void render_video_play(const struct player_status *st)
     if (!show_hud)
         return;
 
-    /* Top translucent title bar */
-    gfx_fill_round_rect(12, 10, UI_W - 24, 44, 18, 0xB8141418U);
-    gfx_draw_icon(vs.playing ? "play" : "pause", 24, 21, 22, vs.playing ? 0xFF69E484U : 0xFFF5B74EU);
-    char hdr[160];
-    if (vs.height > 0)
-        snprintf(hdr, sizeof(hdr), "%s  (%dp)", vs.title, vs.height);
-    else
-        snprintf(hdr, sizeof(hdr), "%s", vs.title);
-    gfx_draw_text_ellipsize(54, 19, UI_W - 80, hdr, 21.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
+    /* Authentic iPod Classic 7G Video OSD: full-width dark translucent top & bottom bars */
+    gfx_fill_rect(0, 0, UI_W, 36, 0xB80A0C10U);
+    int vtw = gfx_text_width(vs.title, 22.0f, UI_FONT_SEMIBOLD);
+    if (vtw > UI_W - 140) vtw = UI_W - 140;
+    gfx_draw_text_ellipsize((UI_W - vtw) / 2, 5, UI_W - 140, vs.title, 22.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
+    gfx_draw_icon(vs.playing ? "play" : "pause", UI_W - 76, 8, 20, 0xFFFFFFFFU);
+    gfx_draw_battery_icon_mono(UI_W - 48, 8, g_cached_bat_pct, g_cached_bat_chg, 0xFFFFFFFFU);
 
-    /* Bottom translucent progress / volume bar */
-    gfx_fill_round_rect(12, UI_H - 64, UI_W - 24, 54, 18, 0xB8141418U);
-    int bx = 28, by = UI_H - 50, bw = UI_W - 56, bh = 12;
+    gfx_fill_rect(0, UI_H - 52, UI_W, 52, 0xB80A0C10U);
     if (show_vol && st) {
-        gfx_fill_round_rect(bx, by, bw, bh, 6, 0xFF3A3A44U);
+        gfx_draw_bitmap_tinted("volume_left", 24, UI_H - 35, 0xFFFFFFFFU);
+        int bx = 58, by = UI_H - 35, bw = UI_W - 116, bh = 18;
+        gfx_fill_rect(bx, by, bw, bh, 0xFFFFFFFFU);
         int vw = (bw * st->volume_pct) / 100;
-        uint32_t vcol = (st->volume_pct > SAFE_VOL_LIMIT) ? COL_DANGER : COL_SUCCESS;
-        if (vw > 0) gfx_fill_round_rect(bx, by, vw < 12 ? 12 : vw, bh, 6, vcol);
-        char vstr[32];
-        snprintf(vstr, sizeof(vstr), "%s %d%%", TR_ID(STR_VOLUME), st->volume_pct);
-        gfx_draw_text(bx, by + 18, vstr, 18.5f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
+        if (vw > 0) gfx_fill_rect(bx, by, vw, bh, 0xFF2FA8FFU);
+        gfx_draw_bitmap_tinted("volume_right", UI_W - 48, UI_H - 35, 0xFFFFFFFFU);
     } else {
-        gfx_fill_round_rect(bx, by, bw, bh, 6, 0xFF3A3A44U);
+        char t_cur[16], t_rem[20];
+        uint32_t pos_s = (uint32_t)(vs.pos_ms > 0 ? vs.pos_ms : 0);
+        uint32_t dur_s = (uint32_t)(vs.dur_ms > 0 ? vs.dur_ms : 0);
+        uint32_t rem_s = (dur_s > pos_s) ? (dur_s - pos_s) : 0;
+        format_mmss(pos_s, t_cur, sizeof(t_cur));
+        char rem_raw[16];
+        format_mmss(rem_s, rem_raw, sizeof(rem_raw));
+        snprintf(t_rem, sizeof(t_rem), "-%s", rem_raw);
+        gfx_draw_text(14, UI_H - 37, t_cur, 20.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
+        int rw = gfx_text_width(t_rem, 20.0f, UI_FONT_SEMIBOLD);
+        gfx_draw_text(UI_W - 14 - rw, UI_H - 37, t_rem, 20.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
+        int bx = 78, by = UI_H - 34, bw = UI_W - 156, bh = 16;
+        gfx_fill_rect(bx, by, bw, bh, 0xFFFFFFFFU);
         int fill_w = (vs.dur_ms > 0) ? (int)((vs.pos_ms * (int64_t)bw) / vs.dur_ms) : 0;
         if (fill_w < 0) fill_w = 0;
         if (fill_w > bw) fill_w = bw;
-        if (fill_w > 0) gfx_fill_round_rect(bx, by, fill_w < 12 ? 12 : fill_w, bh, 6, COL_ACCENT);
-        char t_cur[16], t_dur[16];
-        format_mmss((uint32_t)(vs.pos_ms > 0 ? vs.pos_ms : 0), t_cur, sizeof(t_cur));
-        format_mmss((uint32_t)(vs.dur_ms > 0 ? vs.dur_ms : 0), t_dur, sizeof(t_dur));
-        gfx_draw_text(bx, by + 18, t_cur, 18.5f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
-        int dw = gfx_text_width(t_dur, 18.5f, UI_FONT_SEMIBOLD);
-        gfx_draw_text(bx + bw - dw, by + 18, t_dur, 18.5f, UI_FONT_SEMIBOLD, 0xFFD0D0D8U);
+        if (fill_w > 0) gfx_fill_rect(bx, by, fill_w, bh, 0xFF2FA8FFU);
     }
 }
 
@@ -4778,13 +4922,8 @@ static void handle_short_select(const struct player_status *st)
             push_filter_index(pl->track_indices[i]);
         push_screen(SCR_FILTERED_SONGS);
     } else if (g_screen == SCR_FAV_RATINGS) {
-        snprintf(g_filter_title, sizeof(g_filter_title), "%s", fav_rating_cat_label(g_list_sel));
-        reset_filter_list();
-        for (int i = 0; i < g_db.track_count; i++) {
-            if (track_matches_fav_rating_cat(i, g_list_sel))
-                push_filter_index(i);
-        }
-        push_screen(SCR_FILTERED_SONGS);
+        build_cat_artists(3, fav_rating_cat_label(g_list_sel), 0, g_list_sel);
+        push_screen(SCR_CAT_ARTISTS);
     } else if (g_screen == SCR_WALLPAPER || g_screen == SCR_FONT_PICKER) {
         if (g_list_sel >= 0 && g_list_sel < g_wp_count) {
             const struct wp_entry *we = &g_wp_items[g_list_sel];
@@ -4837,16 +4976,19 @@ static void handle_short_select(const struct player_status *st)
             }
         }
     } else if (g_screen == SCR_MUSIC_MENU) {
-        if (g_list_sel == 0) { g_cf_flipped = false; push_screen(SCR_COVERFLOW); }
-        else if (g_list_sel == 1) push_screen(SCR_PLAYLISTS);
-        else if (g_list_sel == 2) push_screen(SCR_ARTISTS);
-        else if (g_list_sel == 3) push_screen(SCR_ALBUMS);
-        else if (g_list_sel == 4) push_screen(SCR_SONGS);
-        else if (g_list_sel == 5) { genres_rebuild(&g_db); push_screen(SCR_GENRES); }
-        else if (g_list_sel == 6) { years_rebuild(&g_db); push_screen(SCR_YEARS); }
-        else if (g_list_sel == 7) open_audiobooks();
-        else if (g_list_sel == 8) push_screen(SCR_FAV_RATINGS);
-        else if (g_list_sel == 9) {
+        int ids[10];
+        int mc = pear_music_menu_items(ids);
+        int mid = (g_list_sel >= 0 && g_list_sel < mc) ? ids[g_list_sel] : -1;
+        if (mid == 0) { g_cf_flipped = false; push_screen(SCR_COVERFLOW); }
+        else if (mid == 1) push_screen(SCR_PLAYLISTS);
+        else if (mid == 2) push_screen(SCR_ARTISTS);
+        else if (mid == 3) push_screen(SCR_ALBUMS);
+        else if (mid == 4) push_screen(SCR_SONGS);
+        else if (mid == 5) { genres_rebuild(&g_db); push_screen(SCR_GENRES); }
+        else if (mid == 6) { years_rebuild(&g_db); push_screen(SCR_YEARS); }
+        else if (mid == 7) open_audiobooks();
+        else if (mid == 8) push_screen(SCR_FAV_RATINGS);
+        else if (mid == 9) {
             struct y1_kbd_config kcfg;
             y1_kbd_get(&kcfg);
             g_search_len = 0; g_search_cursor = 0; g_search_buf[0] = '\0';
@@ -4892,12 +5034,20 @@ static void handle_short_select(const struct player_status *st)
             push_screen(SCR_BOOK_READ);
     } else if (g_screen == SCR_GENRES) {
         if (g_list_sel >= 0 && g_list_sel < g_genre_count) {
-            if (build_filtered_album_list(1, g_genres[g_list_sel].name, 0))
-                push_screen(SCR_ARTIST_ALBUMS);
+            build_cat_artists(1, g_genres[g_list_sel].name, 0, 0);
+            push_screen(SCR_CAT_ARTISTS);
         }
     } else if (g_screen == SCR_YEARS) {
         if (g_list_sel >= 0 && g_list_sel < g_year_count) {
-            if (build_filtered_album_list(2, g_years[g_list_sel].label, g_years[g_list_sel].year))
+            build_cat_artists(2, g_years[g_list_sel].label, g_years[g_list_sel].year, 0);
+            push_screen(SCR_CAT_ARTISTS);
+        }
+    } else if (g_screen == SCR_CAT_ARTISTS) {
+        if (g_list_sel == 0) {
+            if (build_filtered_album_list(g_cat_mode, g_cat_label, g_cat_year, g_cat_rating))
+                push_screen(SCR_ARTIST_ALBUMS);
+        } else if (g_list_sel >= 1 && g_list_sel <= g_cat_artist_count) {
+            if (build_artist_album_list(g_cat_artists[g_list_sel - 1]))
                 push_screen(SCR_ARTIST_ALBUMS);
         }
     } else if (g_screen == SCR_SMART_MIXES) {
@@ -4983,6 +5133,14 @@ static void handle_short_select(const struct player_status *st)
             case 6: reload_library(); show_toast(TR_ID(STR_LIBRARY_REFRESHED), 1200); break;
             case 7: launch_system_settings(); break;
             case 8: push_screen(SCR_HOLD_SETTINGS); break;
+            case 9:
+                g_show_years = g_show_years ? 0 : 1;
+                save_meui_prefs();
+                break;
+            case 10:
+                g_show_ratings = g_show_ratings ? 0 : 1;
+                save_meui_prefs();
+                break;
         }
     } else if (g_screen == SCR_HOLD_SETTINGS) {
         if (g_list_sel == 0) {
@@ -5274,9 +5432,26 @@ static void handle_non_select_button(uint32_t btn, int ev_value)
     if (g_screen == SCR_NOW_PLAYING) {
         if (btn == Y1_BTN_MENU) { g_np_view_mode = 0; g_show_lyrics = false; pop_screen(); }
         else if (g_np_view_mode == 1) {
-            /* Scrubber */
-            if (btn == Y1_BTN_SCROLL_FWD) player_seek_delta_ms(5000);
-            else if (btn == Y1_BTN_SCROLL_BACK) player_seek_delta_ms(-5000);
+            /* Scrubber: 1s per tick with wheel acceleration */
+            if (btn == Y1_BTN_SCROLL_FWD || btn == Y1_BTN_SCROLL_BACK) {
+                static uint64_t s_last_scrub_ms = 0;
+                static int s_scrub_streak = 0;
+                static int s_scrub_dir = 0;
+                int dir = (btn == Y1_BTN_SCROLL_FWD) ? 1 : -1;
+                uint64_t now = now_ms();
+                if (dir == s_scrub_dir && (now - s_last_scrub_ms) < 280) {
+                    s_scrub_streak++;
+                } else {
+                    s_scrub_streak = 0;
+                    s_scrub_dir = dir;
+                }
+                s_last_scrub_ms = now;
+                int step_sec = 1;
+                if (s_scrub_streak >= 16) step_sec = 10;
+                else if (s_scrub_streak >= 10) step_sec = 5;
+                else if (s_scrub_streak >= 5) step_sec = 2;
+                player_seek_delta_ms(dir * step_sec * 1000);
+            }
         } else if (g_np_view_mode == 2) {
             /* Star Rating */
             struct player_status pst;
@@ -5871,7 +6046,7 @@ int main(void)
         float modal_target = (g_ctx_open || g_pl_pick_open || g_vol_warn_open || g_slider_open || g_dd_open) ? 1.0f : 0.0f;
         float slider_target = (float)(g_brightness - 1) / 99.0f;
         if (g_screen_enter_ms == 0) g_screen_enter_ms = tnow;
-        float title_clock_target = (g_time_in_title && (tnow - g_last_activity_ms >= 2000ULL)) ? 1.0f : 0.0f;
+        float title_clock_target = (g_time_in_title && (tnow - g_last_activity_ms >= 10000ULL)) ? 1.0f : 0.0f;
         float cf_flip_target = g_cf_flipped ? 1.0f : 0.0f;
         bool anim_pending = (g_trans_dir != 0 ||
                              home_art_anim ||
@@ -5923,8 +6098,8 @@ int main(void)
             int rem = (int)(g_abc_until_ms - tnow);
             if (rem < wait_ms) wait_ms = rem;
         }
-        if (!g_screen_off && g_time_in_title && tnow >= g_last_activity_ms && (tnow - g_last_activity_ms) < 2000ULL) {
-            int rem = (int)(2000ULL - (tnow - g_last_activity_ms)) + 10;
+        if (!g_screen_off && g_time_in_title && tnow >= g_last_activity_ms && (tnow - g_last_activity_ms) < 10000ULL) {
+            int rem = (int)(10000ULL - (tnow - g_last_activity_ms)) + 10;
             if (rem < wait_ms) wait_ms = rem;
         }
 
