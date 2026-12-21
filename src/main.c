@@ -520,7 +520,7 @@ static bool g_inni_last_on_home = true;
 static struct inni_theme_entry g_theme_list[INNI_THEME_MAX];
 static int g_theme_count = 0;
 
-static int ctx_item_count(void) { return g_ctx_from_queue ? 6 : (g_ctx_from_np ? 10 : 6); }
+static int ctx_item_count(void) { return g_ctx_from_queue ? 6 : (g_ctx_from_np ? 11 : 7); }
 
 /* Long-press detection for Center/Select & Prev/Next seek */
 static bool     g_sel_held = false;
@@ -1014,22 +1014,28 @@ static int cf_album_at(int pos)
 static const char *list_item_sort_name(int idx)
 {
     if (g_screen == SCR_SONGS) {
-        if (idx == 0) return TR_ID(STR_SHUFFLE);
-        if (idx - 1 < g_db.track_count) return g_db.tracks[idx - 1].title;
+        if (idx >= 0 && idx < g_db.track_count)
+            return g_db.tracks[idx].artist[0] ? g_db.tracks[idx].artist : g_db.tracks[idx].title;
     }
     if (g_screen == SCR_FILTERED_SONGS) {
-        if (idx == 0) return TR_ID(STR_SHUFFLE);
-        if (idx - 1 < g_filter_count) return g_db.tracks[g_filter_indices[idx - 1]].title;
+        if (idx >= 0 && idx < g_filter_count)
+            return g_db.tracks[g_filter_indices[idx]].title;
     }
-    if (g_screen == SCR_ARTISTS && idx < g_db.artist_count)
+    if (g_screen == SCR_ARTISTS && idx >= 0 && idx < g_db.artist_count)
         return g_db.artists[idx].name;
-    if (g_screen == SCR_ARTIST_ALBUMS && idx < g_artist_album_count)
+    if (g_screen == SCR_ARTIST_ALBUMS && idx >= 0 && idx < g_artist_album_count) {
+        if (g_artist_album_mode != 0) {
+            int ti = g_artist_album_groups[idx].first_track_idx;
+            if (ti >= 0 && ti < g_db.track_count && g_db.tracks[ti].artist[0])
+                return g_db.tracks[ti].artist;
+        }
         return g_artist_album_groups[idx].name;
-    if (g_screen == SCR_COVERFLOW && idx < g_db.album_count)
+    }
+    if (g_screen == SCR_COVERFLOW && idx >= 0 && idx < g_db.album_count)
         return cf_album_artist(cf_album_at(idx));
-    if (g_screen == SCR_ALBUMS && idx < g_db.album_count)
-        return g_db.albums[idx].name;
-    if (g_screen == SCR_PLAYLISTS && idx < g_db.playlist_count)
+    if (g_screen == SCR_ALBUMS && idx >= 0 && idx < g_db.album_count)
+        return cf_album_artist(idx);
+    if (g_screen == SCR_PLAYLISTS && idx >= 0 && idx < g_db.playlist_count)
         return g_db.playlists[idx].name;
     return "";
 }
@@ -3895,13 +3901,13 @@ static void render_context_menu(const struct player_status *st, float anim)
         snprintf(ab_ko, sizeof(ab_ko), "구간 반복: 해제");
     }
 
-    const char *labels_en[10] = {
+    const char *labels_en[11] = {
         "Play Next", "Add to Queue", "View Queue", "Add to Playlist...",
-        rate_en, "Go to Album", shuf_en, rep_en, lyr_en, ab_en
+        rate_en, "Go to Album", "Go to Artist", shuf_en, rep_en, lyr_en, ab_en
     };
-    const char *labels_ko[10] = {
+    const char *labels_ko[11] = {
         STR_CTX_PLAY_NEXT_KO, STR_CTX_ADD_QUEUE_KO, STR_CTX_VIEW_QUEUE_KO, STR_CTX_ADD_PL_KO,
-        rate_ko, STR_CTX_GOTO_ALBUM_KO, shuf_ko, rep_ko, lyr_ko, ab_ko
+        rate_ko, STR_CTX_GOTO_ALBUM_KO, "아티스트로 이동", shuf_ko, rep_ko, lyr_ko, ab_ko
     };
     const char *q_en[6] = {
         "Remove from Queue", "Move Up", "Move Down", "Play Now",
@@ -4760,19 +4766,23 @@ static void execute_context_action(const struct player_status *st)
         const char *alb = tr->album[0] ? tr->album : "Unknown Album";
         open_album_tracks(alb);
     } else if (g_ctx_sel == 6) {
+        const char *art = tr->artist[0] ? tr->artist : "Unknown Artist";
+        if (build_artist_album_list(art))
+            push_screen(SCR_ARTIST_ALBUMS);
+    } else if (g_ctx_sel == 7) {
         bool ns = st ? !st->shuffle : true;
         player_set_shuffle(ns);
         show_toast(ns ? TR_ID(STR_SHUFFLE_ON) : TR_ID(STR_SHUFFLE_OFF), 1200);
-    } else if (g_ctx_sel == 7) {
+    } else if (g_ctx_sel == 8) {
         enum repeat_mode nr = (enum repeat_mode)(((st ? st->repeat : REPEAT_ALL) + 1) % 3);
         player_set_repeat(nr);
         show_toast(nr == REPEAT_OFF ? TR_ID(STR_REPEAT_OFF)
                  : (nr == REPEAT_ONE ? TR_ID(STR_REPEAT_ONE)
                                      : TR_ID(STR_REPEAT_ALL)), 1200);
-    } else if (g_ctx_sel == 8) {
+    } else if (g_ctx_sel == 9) {
         g_show_lyrics = !g_show_lyrics;
         show_toast(g_show_lyrics ? TR("Lyrics ON", "가사 켜짐") : TR("Lyrics OFF", "가사 꺼짐"), 1200);
-    } else if (g_ctx_sel == 9) {
+    } else if (g_ctx_sel == 10) {
         int prev_ab = st ? st->ab_state : 0;
         player_ab_toggle();
         if (prev_ab == 0)
