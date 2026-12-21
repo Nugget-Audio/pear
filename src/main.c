@@ -1657,14 +1657,9 @@ static void open_album_tracks(const char *album_name)
 
 static int find_album_group_index(const char *album_name)
 {
-    int lo = 0;
-    int hi = g_db.album_count;
-    while (lo < hi) {
-        int mid = lo + (hi - lo) / 2;
-        int cmp = strcasecmp(g_db.albums[mid].name, album_name);
-        if (cmp == 0) return mid;
-        if (cmp < 0) lo = mid + 1;
-        else hi = mid;
+    for (int i = 0; i < g_db.album_count; i++) {
+        if (strcasecmp(g_db.albums[i].name, album_name) == 0)
+            return i;
     }
     return -1;
 }
@@ -2490,10 +2485,8 @@ static void render_list_screen(const struct player_status *st, int ox)
      * - Settings: 7 x 36px = 252px (y=30..282 exact, bottom hint band 282..360)
      * - Single-line lists: 10 x 33px = 330px (y=30..360 exact) */
     int visible = is_two_line ? 4 : 9;
-    int row_h   = is_two_line ? 82 : 36;
-    int gap     = 0;
     int top_y   = 30;
-    int step = row_h + gap;
+    int list_h  = UI_H - top_y;
     if (g_list_sel < g_list_scroll) g_list_scroll = g_list_sel;
     if (g_list_sel >= g_list_scroll + visible) g_list_scroll = g_list_sel - visible + 1;
     if (g_list_scroll < 0) g_list_scroll = 0;
@@ -2508,7 +2501,10 @@ static void render_list_screen(const struct player_status *st, int ox)
     gfx_set_clip_y(30, UI_H);
     uint64_t tnow = now_ms();
     for (int idx = first_idx; idx < last_idx; idx++) {
-        int y = top_y + (idx - g_list_scroll) * step;
+        int rel = idx - g_list_scroll;
+        int y = top_y + (rel * list_h) / visible;
+        int y_next = top_y + ((rel + 1) * list_h) / visible;
+        int row_h = y_next - y;
         if (y + row_h <= 30 || y >= UI_H) continue;
         bool sel = (idx == g_list_sel);
         float t = item_pill_get((int)g_screen, idx, sel, tnow);
@@ -2562,8 +2558,8 @@ static void render_list_screen(const struct player_status *st, int ox)
             } else {
                 const struct art_bitmap *art = album_art_get_for_track(tr);
                 if (art) {
-                    gfx_blit_rgb565_squircle(x, y, 82, 82, 0, art->rgb565, art->w, art->h);
-                    text_x = x + 94;
+                    gfx_blit_rgb565_squircle(x, y, row_h, row_h, 0, art->rgb565, art->w, art->h);
+                    text_x = x + row_h + 12;
                 } else {
                     text_x = x + 14;
                 }
@@ -2596,12 +2592,11 @@ static void render_list_screen(const struct player_status *st, int ox)
                 const struct ipod_track *ft = &g_db.tracks[g->first_track_idx];
                 const struct art_bitmap *art = album_art_get_for_track(ft);
                 if (art) {
-                    gfx_blit_rgb565_squircle(x, y, 82, 82, 0, art->rgb565, art->w, art->h);
-                    text_x = x + 94;
+                    gfx_blit_rgb565_squircle(x, y, row_h, row_h, 0, art->rgb565, art->w, art->h);
+                    text_x = x + row_h + 12;
                 }
-                char ystr[16] = "";
-                if (ft->year > 0) snprintf(ystr, sizeof(ystr), "%u", ft->year);
-                format_meta_pair(sub, sizeof(sub), ft->genre, ystr);
+                if (ft->artist[0])
+                    snprintf(sub, sizeof(sub), "%s", ft->artist);
             }
             int text_w = w - (text_x - x) - 34;
             gfx_draw_text_ellipsize(text_x, y + 10, text_w, g->name, 32.0f, UI_FONT_SEMIBOLD, fg);
@@ -3019,7 +3014,7 @@ static void render_list_screen(const struct player_status *st, int ox)
         gfx_draw_text_ellipsize(hx, 212, rw - 24, hint, 20.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
         gfx_draw_ipod_pane_shadow(rx);
     } else {
-        gfx_draw_scrollbar(UI_W - 6, top_y, visible * step - gap, g_list_scroll_anim, visible, total);
+        gfx_draw_scrollbar(UI_W - 6, top_y, list_h, g_list_scroll_anim, visible, total);
     }
     free(q_buf);
 }
