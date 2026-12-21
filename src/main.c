@@ -3229,7 +3229,10 @@ static void render_now_playing(const struct player_status *st, int ox)
             gfx_draw_ipod_stars(tx, 174, rating_10, false);
 
         char cnt[40];
-        snprintf(cnt, sizeof(cnt), TR("%d of %d", "%d / %d"), st->queue_pos + 1, st->queue_len);
+        if (g_lang == 1)
+            snprintf(cnt, sizeof(cnt), "%d 중 %d", st->queue_len, st->queue_pos + 1);
+        else
+            snprintf(cnt, sizeof(cnt), "%d of %d", st->queue_pos + 1, st->queue_len);
         gfx_draw_text(tx, 196, cnt, 26.0f, UI_FONT_SEMIBOLD, 0xFF393C39U);
 
         if (st->ab_state > 0)
