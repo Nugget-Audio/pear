@@ -98,6 +98,9 @@ static int  g_np_view_mode = 0;        /* 0=Progress, 1=Scrubber, 2=Rating, 3=Sh
 static int  g_np_prev_mode = 0;
 static uint64_t g_np_bar_anim_ms = 0;  /* 230ms left-push animation for bottom row */
 static bool g_cf_flipped = false;      /* Cover Flow flip-to-tracks overlay */
+static bool g_cf_to_np_active = false; /* Cover Flow -> Now Playing flip & glide animation */
+static uint64_t g_cf_to_np_start_ms = 0;
+static int  g_cf_to_np_album_idx = 0;
 static int  g_cf_last_sel = 0;         /* Remember last selected Cover Flow album */
 static float g_cf_flip_anim = 0.0f;    /* 0.0 = cover front, 1.0 = tracks back */
 static int  g_cf_track_sel = 0;
@@ -2381,6 +2384,56 @@ static void render_home(const struct player_status *st, int ox)
 /* =========================================================================
  * Cover Flow (Basic 3x2 Album Art Grid)
  * ========================================================================= */
+static void render_cf_tracklist_card(int cx, int cy, int cw, int ch,
+                                     const struct ipod_group *alb, const char *artist)
+{
+    gfx_fill_rect(cx, cy, cw, ch, 0xFFFFFFFFU);
+    gfx_fill_vgrad(cx, cy, cw, 60, 0xFF7BA8D9U, 0xFF5A8EC8U);
+    gfx_fill_rect(cx, cy + 60, cw, 1, 0xFF4778B0U);
+    gfx_draw_text_ellipsize(cx + 14, cy + 4, cw - 28, alb->name, 28.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
+    gfx_draw_text_ellipsize(cx + 14, cy + 34, cw - 28, artist ? artist : "", 22.0f, UI_FONT_SEMIBOLD, 0xFFD2E5F9U);
+
+    int vis = 7, rh = 37;
+    int sc = 0;
+    if (g_cf_track_sel >= vis) sc = g_cf_track_sel - vis + 1;
+    if (sc > g_filter_count - vis) sc = g_filter_count - vis;
+    if (sc < 0) sc = 0;
+    bool cf_has_tnums = false;
+    for (int k = 0; k < g_filter_count; k++) {
+        if (g_db.tracks[g_filter_indices[k]].track_num > 0) { cf_has_tnums = true; break; }
+    }
+    int sb_pad = (g_filter_count > vis) ? 10 : 0;
+    for (int i = 0; i < vis && (sc + i) < g_filter_count; i++) {
+        int ti = g_filter_indices[sc + i];
+        const struct ipod_track *tr = &g_db.tracks[ti];
+        int ry = cy + 61 + i * rh;
+        bool s = ((sc + i) == g_cf_track_sel);
+        if (s) draw_ipod_sel_bar(cx, ry, cw, rh);
+        char dstr[16] = "";
+        if (tr->duration_ms > 0) format_mmss(tr->duration_ms, dstr, sizeof(dstr));
+        int dw = gfx_text_width(dstr, 22.0f, UI_FONT_SEMIBOLD);
+        int tx = cx + 14;
+        if (cf_has_tnums) {
+            if (tr->track_num > 0) {
+                char tnum[12];
+                snprintf(tnum, sizeof(tnum), "%u", (unsigned)tr->track_num);
+                int nw = gfx_text_width(tnum, 22.0f, UI_FONT_SEMIBOLD);
+                gfx_draw_text(cx + 10 + (28 - nw) / 2, ry + 6, tnum, 22.0f, UI_FONT_SEMIBOLD,
+                              s ? 0xFFFFFFFFU : 0xFF555555U);
+            }
+            tx = cx + 46;
+        }
+        gfx_draw_text_ellipsize(tx, ry + 3, (cx + cw - 20 - sb_pad - dw) - tx, tr->title, 26.0f, UI_FONT_SEMIBOLD,
+                                s ? 0xFFFFFFFFU : 0xFF000000U);
+        if (dstr[0])
+            gfx_draw_text(cx + cw - 14 - sb_pad - dw, ry + 6, dstr, 22.0f, UI_FONT_SEMIBOLD,
+                          s ? 0xFFFFFFFFU : 0xFF000000U);
+    }
+    if (g_filter_count > vis) {
+        gfx_draw_scrollbar(cx + cw - 8, cy + 63, ch - 66, (float)sc, vis, g_filter_count);
+    }
+}
+
 static void render_coverflow(const struct player_status *st, int ox)
 {
     draw_header(TR_ID(STR_COVER_FLOW), "layout-grid", st);
@@ -2441,14 +2494,30 @@ static void render_coverflow(const struct player_status *st, int ox)
 
         int alb_idx = cf_album_at(idx);
         int ti = g_db.albums[alb_idx].first_track_idx;
-        const struct art_bitmap *art = (ti >= 0 && ti < g_db.track_count)
-            ? album_art_get_for_track(&g_db.tracks[ti]) : NULL;
+        bool cf_fast = (fabsf((float)g_list_sel - g_list_scroll_anim) > 5.0f) ||
+                       ((now_ms() - g_last_activity_ms) < 180ULL && fabsf((float)g_list_sel - g_list_scroll_anim) > 0.6f);
+        const struct art_bitmap *art = NULL;
+        if (ti >= 0 && ti < g_db.track_count) {
+            art = cf_fast ? album_art_get_cached_for_track(&g_db.tracks[ti])
+                          : album_art_get_for_track(&g_db.tracks[ti]);
+        }
         if (art) {
             gfx_blit_rgb565_coverflow(dx, dy, cw, ch, art->rgb565, art->w, art->h, tilt, darken);
         } else {
-            gfx_fill_round_rect(dx, dy, cw, ch, 8, COL_SURFACE);
-            if (cw >= 80)
-                gfx_draw_icon("disc-3", dx + (cw - 48) / 2, dy + (ch - 48) / 2, 48, COL_TEXT_DIM);
+            static uint16_t s_cf_ph[64 * 64];
+            static bool s_cf_ph_init = false;
+            if (!s_cf_ph_init) {
+                for (int py = 0; py < 64; py++) {
+                    int v = 232 - (py * 30) / 63;
+                    uint16_t c = (uint16_t)(((v >> 3) << 11) | ((v >> 2) << 5) | (v >> 3));
+                    for (int px = 0; px < 64; px++) {
+                        bool edge = (px == 0 || px == 63 || py == 0 || py == 63);
+                        s_cf_ph[py * 64 + px] = edge ? 0xBDF7U : c;
+                    }
+                }
+                s_cf_ph_init = true;
+            }
+            gfx_blit_rgb565_coverflow(dx, dy, cw, ch, s_cf_ph, 64, 64, tilt, darken);
         }
     }
     gfx_reset_clip();
@@ -2459,82 +2528,41 @@ static void render_coverflow(const struct player_status *st, int ox)
     if (alb->first_track_idx >= 0 && alb->first_track_idx < g_db.track_count)
         artist = g_db.tracks[alb->first_track_idx].artist;
 
-    int tw1 = gfx_text_width(alb->name, 28.0f, UI_FONT_SEMIBOLD);
+    int tw1 = gfx_text_width(alb->name, 30.0f, UI_FONT_SEMIBOLD);
     int tx1 = (tw1 < UI_W - 32) ? ((UI_W - tw1) / 2 + ox) : (16 + ox);
-    gfx_draw_text_ellipsize(tx1, 286, UI_W - 32, alb->name, 28.0f, UI_FONT_SEMIBOLD, COL_TEXT);
+    gfx_draw_text_ellipsize(tx1, 286, UI_W - 32, alb->name, 30.0f, UI_FONT_SEMIBOLD, COL_TEXT);
 
     if (artist && artist[0]) {
-        int tw2 = gfx_text_width(artist, 24.0f, UI_FONT_REGULAR);
+        int tw2 = gfx_text_width(artist, 30.0f, UI_FONT_SEMIBOLD);
         int tx2 = (tw2 < UI_W - 32) ? ((UI_W - tw2) / 2 + ox) : (16 + ox);
-        gfx_draw_text_ellipsize(tx2, 320, UI_W - 32, artist, 24.0f, UI_FONT_REGULAR, COL_TEXT_DIM);
+        gfx_draw_text_ellipsize(tx2, 314, UI_W - 32, artist, 30.0f, UI_FONT_SEMIBOLD, COL_TEXT);
     }
 
     /* Authentic Apple iPod Classic 7G / Cover Flow Flipped Track Sheet:
-     * Sharp square corners (no rounded corners, no grey border), full height to bottom,
-     * steel-blue header + crisp white track list, smooth 3D Y-axis flip expansion */
+     * True 3D Y-axis flip attached to the back of the album art */
     if (g_cf_flip_anim >= 0.5f) {
         float b_t = (g_cf_flip_anim - 0.5f) * 2.0f; /* 0..1 */
-        float back_scale = sinf(b_t * 1.5707963f);
-        if (back_scale < 0.03f) back_scale = 0.03f;
         int full_w = 384;
         int cy = 38;
-        int ch = UI_H - cy; /* extends cleanly to bottom edge y=360 */
-        int cw = (int)roundf((float)full_w * back_scale);
-        if (cw < 4) cw = 4;
-        int cx = (UI_W - cw) / 2 + ox;
+        int ch = UI_H - cy;
+        int full_x = (UI_W - full_w) / 2;
 
-        /* Soft feathered drop shadows on left and right sides of the flipped sheet */
-        for (int s = 0; s < 10; s++) {
-            float t = 1.0f - (float)s / 10.0f;
-            uint32_t a = (uint32_t)roundf(t * t * 68.0f);
-            if (a == 0) continue;
-            uint32_t scol = (a << 24);
-            gfx_fill_rect(cx - 1 - s, cy + 2, 1, ch - 2, scol);
-            gfx_fill_rect(cx + cw + s, cy + 2, 1, ch - 2, scol);
-        }
-
-        gfx_fill_rect(cx, cy, cw, ch, 0xFFFFFFFFU);
-        gfx_fill_vgrad(cx, cy, cw, 60, 0xFF7BA8D9U, 0xFF5A8EC8U);
-        gfx_fill_rect(cx, cy + 60, cw, 1, 0xFF4778B0U);
-        if (back_scale > 0.50f) {
-            gfx_draw_text_ellipsize(cx + 14, cy + 4, cw - 28, alb->name, 28.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
-            gfx_draw_text_ellipsize(cx + 14, cy + 34, cw - 28, artist ? artist : "", 22.0f, UI_FONT_SEMIBOLD, 0xFFD2E5F9U);
-
-            int vis = 7, rh = 37;
-            int sc = 0;
-            if (g_cf_track_sel >= vis) sc = g_cf_track_sel - vis + 1;
-            if (sc > g_filter_count - vis) sc = g_filter_count - vis;
-            if (sc < 0) sc = 0;
-            bool cf_has_tnums = false;
-            for (int k = 0; k < g_filter_count; k++) {
-                if (g_db.tracks[g_filter_indices[k]].track_num > 0) { cf_has_tnums = true; break; }
+        if (b_t < 0.995f) {
+            gfx_cf_back_begin();
+            render_cf_tracklist_card(full_x, cy, full_w, ch, alb, artist);
+            gfx_cf_back_end_flip3d(full_x, cy, full_w, ch, b_t, ox);
+        } else {
+            int cx = full_x + ox;
+            /* Soft feathered drop shadows on left and right sides of the flipped sheet */
+            for (int s = 0; s < 10; s++) {
+                float t = 1.0f - (float)s / 10.0f;
+                uint32_t a = (uint32_t)roundf(t * t * 68.0f);
+                if (a == 0) continue;
+                uint32_t scol = (a << 24);
+                gfx_fill_rect(cx - 1 - s, cy + 2, 1, ch - 2, scol);
+                gfx_fill_rect(cx + full_w + s, cy + 2, 1, ch - 2, scol);
             }
-            for (int i = 0; i < vis && (sc + i) < g_filter_count; i++) {
-                int ti = g_filter_indices[sc + i];
-                const struct ipod_track *tr = &g_db.tracks[ti];
-                int ry = cy + 61 + i * rh;
-                bool s = ((sc + i) == g_cf_track_sel);
-                if (s) draw_ipod_sel_bar(cx, ry, cw, rh);
-                char dstr[16] = "";
-                if (tr->duration_ms > 0) format_mmss(tr->duration_ms, dstr, sizeof(dstr));
-                int dw = gfx_text_width(dstr, 22.0f, UI_FONT_SEMIBOLD);
-                int tx = cx + 14;
-                if (cf_has_tnums) {
-                    if (tr->track_num > 0) {
-                        char tnum[12];
-                        snprintf(tnum, sizeof(tnum), "%u", (unsigned)tr->track_num);
-                        int nw = gfx_text_width(tnum, 22.0f, UI_FONT_SEMIBOLD);
-                        gfx_draw_text(cx + 10 + (28 - nw) / 2, ry + 6, tnum, 22.0f, UI_FONT_SEMIBOLD,
-                                      s ? 0xFFFFFFFFU : 0xFF555555U);
-                    }
-                    tx = cx + 46;
-                }
-                gfx_draw_text_ellipsize(tx, ry + 3, (cx + cw - 20 - dw) - tx, tr->title, 26.0f, UI_FONT_SEMIBOLD,
-                                        s ? 0xFFFFFFFFU : 0xFF000000U);
-                if (dstr[0])
-                    gfx_draw_text(cx + cw - 14 - dw, ry + 6, dstr, 22.0f, UI_FONT_SEMIBOLD,
-                                  s ? 0xFFFFFFFFU : 0xFF000000U);
-            }
+            render_cf_tracklist_card(cx, cy, full_w, ch, alb, artist);
         }
     }
 }
@@ -3315,7 +3343,7 @@ static void draw_np_segmented_selector(int ox, int by, const char *icon_name, in
     else
         gfx_draw_bitmap(icon_name, 52 + ox, by + 2);
 
-    int sx = 104 + ox, sy = by - 4, sw = 300, sh = 34;
+    int sx = 96 + ox, sy = by - 7, sw = 324, sh = 40;
     int seg_w = sw / 3;
     gfx_fill_round_rect(sx - 1, sy - 1, sw + 2, sh + 2, 7, 0xFFB0B6BEU);
     gfx_fill_vgrad(sx, sy, sw, sh, 0xFFE6E9EEU, 0xFFCFD5DDU);
@@ -3325,8 +3353,8 @@ static void draw_np_segmented_selector(int ox, int by, const char *icon_name, in
         bool sel = (i == active_idx);
         if (sel)
             gfx_fill_vgrad(bx0 + 1, sy + 1, seg_w - 2, sh - 2, 0xFFFFFFFFU, 0xFFEDF0F4U);
-        int tw = gfx_text_width(opts[i], 19.5f, UI_FONT_SEMIBOLD);
-        gfx_draw_text(bx0 + (seg_w - tw) / 2, sy + 6, opts[i], 19.5f, UI_FONT_SEMIBOLD,
+        int tw = gfx_text_width(opts[i], 25.0f, UI_FONT_SEMIBOLD);
+        gfx_draw_text(bx0 + (seg_w - tw) / 2, sy + 6, opts[i], 25.0f, UI_FONT_SEMIBOLD,
                       sel ? 0xFF1680DBU : 0xFF2C2F33U);
     }
 }
@@ -3346,7 +3374,7 @@ static void draw_np_bottom_mode(const struct player_status *st, const struct ipo
         draw_np_segmented_selector(ox, by, "repeat_icon", (r_sel == 1) ? 1 : 0, 4, r_opts, r_sel);
     } else {
         /* Progress (0) or Scrubber (1) */
-        int bx = 81 + ox, bw = 318;
+        int bx = 66 + ox, bw = 348;
         char t_cur[16], t_rem[16];
         format_mmss(st->pos_ms, t_cur, sizeof(t_cur));
         uint32_t rem_ms = (st->dur_ms > st->pos_ms) ? (st->dur_ms - st->pos_ms) : 0;
@@ -3355,12 +3383,12 @@ static void draw_np_bottom_mode(const struct player_status *st, const struct ipo
         snprintf(t_rem, sizeof(t_rem), "-%s", t_rem_raw);
 
         int cw = gfx_text_width(t_cur, 26.0f, UI_FONT_SEMIBOLD);
-        gfx_draw_text(bx - 16 - cw, by - 4, t_cur, 26.0f, UI_FONT_SEMIBOLD, 0xFF000000U);
+        gfx_draw_text(bx - 10 - cw, by - 4, t_cur, 26.0f, UI_FONT_SEMIBOLD, 0xFF000000U);
 
         float ratio = (st->dur_ms > 0) ? ((float)st->pos_ms / (float)st->dur_ms) : 0.0f;
         gfx_draw_ipod_np_bar(bx, by, bw, ratio, (mode == 1), true);
 
-        gfx_draw_text(bx + bw + 16, by - 4, t_rem, 26.0f, UI_FONT_SEMIBOLD, 0xFF000000U);
+        gfx_draw_text(bx + bw + 10, by - 4, t_rem, 26.0f, UI_FONT_SEMIBOLD, 0xFF000000U);
     }
 }
 
@@ -3368,10 +3396,10 @@ static void render_np_bottom_strip(const struct player_status *st, const struct 
 {
     int by = 308;
     if (now_ms() < g_vol_hud_until_ms) {
-        int bx = 81 + ox, bw = 318;
-        gfx_draw_bitmap("volume_left", 46 + ox, by - 3);
+        int bx = 66 + ox, bw = 348;
+        gfx_draw_bitmap("volume_left", 36 + ox, by - 3);
         gfx_draw_ipod_np_bar(bx, by, bw, (float)st->volume_pct / 100.0f, false, true);
-        gfx_draw_bitmap("volume_right", 412 + ox, by - 5);
+        gfx_draw_bitmap("volume_right", 422 + ox, by - 5);
         return;
     }
     uint64_t el = (g_np_bar_anim_ms > 0) ? (now_ms() - g_np_bar_anim_ms) : 9999ULL;
@@ -3395,6 +3423,54 @@ static void render_np_bottom_strip(const struct player_status *st, const struct 
 static void render_now_playing(const struct player_status *st, int ox)
 {
     gfx_set_text_shadow(false);
+    if (g_cf_to_np_active && !y1_a11y_reduce_motion()) {
+        uint64_t el = now_ms() - g_cf_to_np_start_ms;
+        if (el < 440ULL && st && st->has_track && st->track_idx >= 0 && st->track_idx < g_db.track_count) {
+            const struct ipod_track *tr = &g_db.tracks[st->track_idx];
+            const struct art_bitmap *art = album_art_get_for_track(tr);
+            gfx_clear(0xFFFFFFFFU);
+            draw_header(TR_ID(STR_NOW_PLAYING), "play", st);
+
+            /* Simultaneous flip + glide from Cover Flow center (240, 158, 184) -> Now Playing (116, 152, 204) */
+            float p = (float)el / 440.0f;
+            if (p > 1.0f) p = 1.0f;
+            float inv = 1.0f - p;
+            float ease = 1.0f - inv * inv * inv;
+            float cur_cx = 240.0f + (116.0f - 240.0f) * ease;
+            float cur_cy = 158.0f + (152.0f - 158.0f) * ease;
+            float cur_sz = 184.0f + (204.0f - 184.0f) * ease;
+
+            if (p < 0.5f) {
+                float back_t = 1.0f - p * 2.0f; /* 1 -> 0 */
+                const struct ipod_group *alb = (g_cf_to_np_album_idx >= 0 && g_cf_to_np_album_idx < g_db.album_count)
+                    ? &g_db.albums[g_cf_to_np_album_idx] : NULL;
+                if (alb) {
+                    int full_w = 384, cy = 38, ch = UI_H - cy, full_x = (UI_W - full_w) / 2;
+                    int ox_shift = (int)roundf(cur_cx - 240.0f) + ox;
+                    gfx_cf_back_begin();
+                    render_cf_tracklist_card(full_x, cy, full_w, ch, alb, tr->artist);
+                    gfx_cf_back_end_flip3d(full_x, cy, full_w, ch, back_t, ox_shift);
+                }
+            } else {
+                float p2 = (p - 0.5f) * 2.0f; /* 0 -> 1 */
+                float f_e = 1.0f - p2;        /* 1 -> 0 */
+                float fscale = cosf(f_e * 1.5707963f);
+                if (fscale < 0.03f) fscale = 0.03f;
+                int cw = (int)roundf(cur_sz * fscale);
+                int ch = (int)roundf(cur_sz);
+                if (cw < 2) cw = 2;
+                int dx = (int)roundf(cur_cx) - cw / 2 + ox;
+                int dy = (int)roundf(cur_cy) - ch / 2;
+                if (art) {
+                    gfx_blit_rgb565_tilt_reflect_amt(dx, dy, cw, ch, art->rgb565, art->w, art->h, p2);
+                } else {
+                    gfx_draw_bitmap("note_pane", dx + (cw - 147) / 2, dy + (ch - 162) / 2);
+                }
+            }
+            return;
+        }
+        g_cf_to_np_active = false;
+    }
     if (y1_bt_is_receiver_mode()) {
         uint8_t rx_status = 0;
         uint32_t rx_pos = 0, rx_dur = 0;
@@ -5037,7 +5113,12 @@ static void handle_short_select(const struct player_status *st)
             player_play_queue(g_filter_indices, g_filter_count, g_cf_track_sel);
             save_resume_state();
             g_cf_flipped = false;
+            g_cf_flip_anim = 0.0f;
+            g_cf_to_np_album_idx = cf_album_at(g_list_sel);
+            g_cf_to_np_active = !y1_a11y_reduce_motion();
+            g_cf_to_np_start_ms = now_ms();
             push_screen(SCR_NOW_PLAYING);
+            g_trans_dir = 0;
         }
     } else if (g_screen == SCR_ALBUMS) {
         open_album_tracks(g_db.albums[g_list_sel].name);
@@ -5746,6 +5827,10 @@ static void handle_non_select_button(uint32_t btn, int ev_value)
                 }
             }
             g_list_sel = next_idx;
+            if (g_screen == SCR_COVERFLOW) {
+                g_list_scroll = g_list_sel;
+                g_list_scroll_anim = (float)g_list_sel;
+            }
             if (!g_abc_label[0])
                 meui_abc_bucket(list_item_sort_name(g_list_sel), g_abc_label, sizeof(g_abc_label));
         } else {
@@ -6222,8 +6307,9 @@ int main(void)
                              home_art_anim ||
                              (g_screen == SCR_HOME && (g_pane_anim_kind != 0 || (g_home_sel >= 0 && g_home_sel <= 2))) ||
                              fabsf(g_title_clock_alpha - title_clock_target) > 0.01f ||
+                             (g_screen == SCR_NOW_PLAYING && g_cf_to_np_active) ||
                              (g_screen == SCR_NOW_PLAYING && g_np_bar_anim_ms > 0 && (tnow - g_np_bar_anim_ms) < 230ULL) ||
-                             (g_screen == SCR_COVERFLOW && fabsf(g_cf_flip_anim - cf_flip_target) > 0.01f) ||
+                             (g_screen == SCR_COVERFLOW && (fabsf(g_cf_flip_anim - cf_flip_target) > 0.0005f || (tnow - g_last_activity_ms) < 1000ULL)) ||
                              fabsf(g_bg_blur_anim - target_blur) > 0.02f ||
                              fabsf(g_home_scroll_anim - (float)g_home_scroll) > 0.02f ||
                              fabsf(g_list_scroll_anim - (float)g_list_scroll) > 0.02f ||
@@ -6543,6 +6629,9 @@ int main(void)
                         }
                     }
                 }
+            } else if (g_screen == SCR_COVERFLOW && g_cf_flipped &&
+                       g_cf_track_sel >= 0 && g_cf_track_sel < g_filter_count) {
+                ti = g_filter_indices[g_cf_track_sel];
             }
             if (ti >= 0) {
                 g_ctx_track_idx = ti;
@@ -6564,6 +6653,8 @@ int main(void)
         /* Always update toggle switches & pills so controls visually respond in Reduce Motion */
         if (item_pill_update_all(tnow)) animating = true;
         if (sw_anim_update_all(tnow)) animating = true;
+        if (g_screen == SCR_NOW_PLAYING && g_cf_to_np_active) animating = true;
+        if (g_screen == SCR_COVERFLOW && (tnow - g_last_activity_ms) < 1000ULL) animating = true;
         if (y1_a11y_reduce_motion()) {
             g_trans_x = 0.0f;
             g_home_scroll_anim = (float)g_home_scroll;

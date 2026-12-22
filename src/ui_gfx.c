@@ -454,9 +454,11 @@ void gfx_blit_argb_scaled(int dx, int dy, int dw, int dh, const uint32_t *argb, 
 }
 
 /* Classic iPod / Innioasis ReflectImageView: aspect-preserving perspective-tilted cover + fading reflection */
-void gfx_blit_rgb565_tilt_reflect(int dx, int dy, int dw, int dh, const uint16_t *rgb565, int sw, int sh)
+void gfx_blit_rgb565_tilt_reflect_amt(int dx, int dy, int dw, int dh, const uint16_t *rgb565, int sw, int sh, float tilt_amt)
 {
     if (!rgb565 || dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
+    if (tilt_amt < 0.0f) tilt_amt = 0.0f;
+    if (tilt_amt > 1.0f) tilt_amt = 1.0f;
     init_rgb565_lut();
 
     /* Keep perspective-tilted cover tall (matching Stock ReflectImageView 200x238):
@@ -477,7 +479,7 @@ void gfx_blit_rgb565_tilt_reflect(int dx, int dy, int dw, int dh, const uint16_t
         dh = fit_h;
     }
 
-    int taper = dh / 16; /* ~6% perspective taper on the right edge */
+    int taper = (int)roundf(((float)dh / 16.0f) * tilt_amt); /* 0..~6% perspective taper on the right edge */
     int refl_h = dh / 4;
 
     /* Faint tilt-adapted drop shadow along the right tilted edge */
@@ -558,6 +560,79 @@ void gfx_blit_rgb565_tilt_reflect(int dx, int dy, int dw, int dh, const uint16_t
     }
 }
 
+void gfx_blit_rgb565_tilt_reflect(int dx, int dy, int dw, int dh, const uint16_t *rgb565, int sw, int sh)
+{
+    gfx_blit_rgb565_tilt_reflect_amt(dx, dy, dw, dh, rgb565, sw, sh, 1.0f);
+}
+
+static uint32_t g_trans_prev[UI_W * UI_H];
+static uint32_t g_trans_cur[UI_W * UI_H];
+
+void gfx_cf_back_begin(void)
+{
+    memcpy(g_trans_prev, fb, sizeof(g_trans_prev));
+}
+
+void gfx_cf_back_end_flip3d(int src_x, int src_y, int src_w, int src_h, float back_t, int ox)
+{
+    memcpy(g_trans_cur, fb, sizeof(g_trans_cur));
+    memcpy(fb, g_trans_prev, sizeof(g_trans_prev));
+
+    if (back_t < 0.0f) back_t = 0.0f;
+    if (back_t > 1.0f) back_t = 1.0f;
+    float sin_a = sinf(back_t * 1.5707963f);
+    if (sin_a < 0.03f) sin_a = 0.03f;
+    float cos_a = cosf(back_t * 1.5707963f);
+
+    float ease = 1.0f - (1.0f - back_t) * (1.0f - back_t);
+    float cur_w_f = (184.0f + ((float)src_w - 184.0f) * ease) * sin_a;
+    float cur_h_f = 184.0f + ((float)src_h - 184.0f) * ease;
+    float center_y = 158.0f + ((float)(src_y + src_h / 2) - 158.0f) * ease;
+    int dst_w = (int)roundf(cur_w_f);
+    if (dst_w < 4) dst_w = 4;
+    int dst_x0 = (UI_W - dst_w) / 2 + ox;
+
+    float persp_taper = cur_h_f * 0.16f * cos_a;
+
+    for (int col = 0; col < dst_w; col++) {
+        int px = dst_x0 + col;
+        if (px < 0 || px >= UI_W) continue;
+        float u = (float)col / (float)(dst_w > 1 ? (dst_w - 1) : 1);
+        int sx = src_x + (int)(u * (float)(src_w - 1));
+        if (sx < 0) sx = 0;
+        if (sx >= UI_W) sx = UI_W - 1;
+
+        float col_h = cur_h_f + (0.5f - u) * 2.0f * persp_taper;
+        if (col_h < 4.0f) col_h = 4.0f;
+        int y0 = (int)roundf(center_y - col_h * 0.5f);
+        int y1 = (int)roundf(center_y + col_h * 0.5f);
+        int span = y1 - y0;
+        if (span <= 0) continue;
+
+        int shade = (int)roundf(u * cos_a * 28.0f);
+        int cy0 = y0 < 30 ? 30 : y0;
+        int cy1 = y1 > UI_H ? UI_H : y1;
+        uint32_t sy_fp = (uint32_t)(((int64_t)(cy0 - y0) * (int64_t)(src_h << 16)) / span);
+        uint32_t sy_step = (uint32_t)(((int64_t)(src_h << 16)) / span);
+        for (int py = cy0; py < cy1; py++) {
+            int sy = src_y + (int)(sy_fp >> 16);
+            sy_fp += sy_step;
+            if (sy < 0) sy = 0;
+            if (sy >= UI_H) sy = UI_H - 1;
+            uint32_t c = g_trans_cur[sy * UI_W + sx];
+            if (shade > 0) {
+                int r = ((int)((c >> 16) & 0xFFU) * (255 - shade)) >> 8;
+                int g = ((int)((c >> 8) & 0xFFU) * (255 - shade)) >> 8;
+                int b = ((int)(c & 0xFFU) * (255 - shade)) >> 8;
+                c = 0xFF000000U | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+            }
+            fb[py * UI_W + px] = c;
+        }
+    }
+}
+
+static inline void blend_pixel(int x, int y, uint32_t col, uint8_t alpha);
+
 void gfx_blit_rgb565_coverflow(int dx, int dy, int dw, int dh,
                                const uint16_t *rgb565, int sw, int sh,
                                float tilt, int darken_pct)
@@ -588,15 +663,35 @@ void gfx_blit_rgb565_coverflow(int dx, int dy, int dw, int dh,
         if (sx >= sw) sx = sw - 1;
         const uint16_t *src_col = rgb565 + sx;
 
-        int inset = 0;
+        int inset_fp = 0;
         if (taper > 0) {
-            if (tilt < 0.0f) inset = (col * taper) / dw;
-            else             inset = ((dw - 1 - col) * taper) / dw;
+            if (tilt < 0.0f) inset_fp = (col * taper * 256) / dw;
+            else             inset_fp = ((dw - 1 - col) * taper * 256) / dw;
         }
+        int inset = inset_fp >> 8;
+        uint8_t aa_frac = (uint8_t)(255 - (inset_fp & 0xFF));
         int col_top = dy + inset;
         int col_bot = dy + dh - inset;
         int col_h = col_bot - col_top;
         if (col_h <= 1) continue;
+
+        /* Sub-pixel edge antialiasing on slanted top & bottom edges */
+        if (taper > 0 && aa_frac > 0) {
+            uint32_t top_c = g_rgb565_lut[src_col[0]];
+            uint32_t bot_c = g_rgb565_lut[src_col[(sh - 1) * sw]];
+            if (bright < 255U) {
+                top_c = (((((top_c >> 16) & 0xFFU) * bright) >> 8) << 16) |
+                        (((((top_c >> 8)  & 0xFFU) * bright) >> 8) << 8)  |
+                        (((( top_c        & 0xFFU) * bright) >> 8));
+                bot_c = (((((bot_c >> 16) & 0xFFU) * bright) >> 8) << 16) |
+                        (((((bot_c >> 8)  & 0xFFU) * bright) >> 8) << 8)  |
+                        (((( bot_c        & 0xFFU) * bright) >> 8));
+            }
+            if (col_top - 1 >= g_clip_y0 && col_top - 1 < g_clip_y1)
+                blend_pixel(x, col_top - 1, top_c & 0x00FFFFFFU, aa_frac);
+            if (col_bot >= g_clip_y0 && col_bot < g_clip_y1)
+                blend_pixel(x, col_bot, bot_c & 0x00FFFFFFU, aa_frac);
+        }
 
         uint32_t sy_step = ((uint32_t)sh << 16) / (uint32_t)col_h;
         int y0 = col_top < g_clip_y0 ? g_clip_y0 : col_top;
@@ -1783,19 +1878,53 @@ void gfx_draw_radio_reflection(int ox, int x0, int y_foot, int w, int reflect_h,
     }
 }
 
+static void blit_pear_bmp_stretch_w(const char *name, int x, int y, int dst_w, int clip_w)
+{
+    const struct pear_bmp_entry *e = get_pear_bmp(name);
+    if (!e || !e->rgba || dst_w <= 0 || clip_w <= 0) return;
+    if (clip_w > dst_w) clip_w = dst_w;
+    int cap = 8;
+    if (cap * 2 > e->w) cap = e->w / 2;
+    if (cap * 2 > dst_w) cap = dst_w / 2;
+    int mid_src = e->w - cap * 2;
+    int mid_dst = dst_w - cap * 2;
+    for (int row = 0; row < e->h; row++) {
+        int py = y + row;
+        if (py < g_clip_y0 || py >= g_clip_y1) continue;
+        const uint8_t *srow = e->rgba + (size_t)row * (size_t)e->w * 4U;
+        for (int col = 0; col < clip_w; col++) {
+            int px = x + col;
+            if (px < g_clip_x0 || px >= g_clip_x1) continue;
+            int sc;
+            if (col < cap) sc = col;
+            else if (col >= dst_w - cap) sc = e->w - (dst_w - col);
+            else sc = cap + (mid_dst > 0 ? ((col - cap) * mid_src) / mid_dst : 0);
+            if (sc < 0) sc = 0;
+            if (sc >= e->w) sc = e->w - 1;
+            uint8_t a = srow[sc * 4 + 3];
+            if (a == 0) continue;
+            uint32_t c = ((uint32_t)srow[sc * 4 + 0] << 16) |
+                         ((uint32_t)srow[sc * 4 + 1] << 8)  |
+                         ((uint32_t)srow[sc * 4 + 2]);
+            if (a == 255) fb[py * UI_W + px] = 0xFF000000U | c;
+            else blend_pixel(px, py, c, a);
+        }
+    }
+}
+
 void gfx_draw_ipod_np_bar(int x, int y, int w, float ratio, bool scrubber, bool show_reflect)
 {
     (void)show_reflect;
     if (w <= 4) return;
     if (ratio < 0.0f) ratio = 0.0f;
     if (ratio > 1.0f) ratio = 1.0f;
-    gfx_draw_bitmap("bar_track", x, y);
+    blit_pear_bmp_stretch_w("bar_track", x, y, w, w);
     if (!scrubber) {
-        int fw = (int)roundf(ratio * 318.0f);
+        int fw = (int)roundf(ratio * (float)w);
         if (fw > 0)
-            gfx_draw_bitmap_clipped_w("bar_fill", x, y, fw);
+            blit_pear_bmp_stretch_w("bar_fill", x, y, w, fw);
     } else {
-        int kx = x + (int)roundf(ratio * (318.0f - 20.0f));
+        int kx = x + (int)roundf(ratio * (float)(w - 20));
         gfx_draw_bitmap("scrub_knob", kx, y);
     }
 }
