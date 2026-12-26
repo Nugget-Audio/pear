@@ -39,8 +39,10 @@ enum screen_id {
     SCR_ALBUMS,
     SCR_PLAYLISTS,
     SCR_FAV_RATINGS,
+    SCR_PHOTO_ALBUMS,
     SCR_PHOTOS,
     SCR_PHOTO_VIEW,
+    SCR_VIDEOS_MENU,
     SCR_VIDEOS,
     SCR_VIDEO_PLAY,
     SCR_FILTERED_SONGS,
@@ -1529,6 +1531,25 @@ static void reload_library(void)
 /* =========================================================================
  * Screen Power Management (Fade In/Out + Keep Audio Playing!) & USB Mode
  * ========================================================================= */
+static bool          g_sleep_have_prev_delta = false;
+static int64_t       g_sleep_prev_delta_ns = 0;
+static bool          g_sleep_have_wake_irqs = false;
+static unsigned long g_sleep_prev_wake_irqs = 0;
+
+static void capture_pre_sleep_baseline(void)
+{
+    struct timespec rt, mt;
+    if (clock_gettime(CLOCK_REALTIME, &rt) == 0 &&
+        clock_gettime(CLOCK_MONOTONIC, &mt) == 0) {
+        g_sleep_prev_delta_ns =
+            ((int64_t)rt.tv_sec - (int64_t)mt.tv_sec) * 1000000000LL +
+            ((int64_t)rt.tv_nsec - (int64_t)mt.tv_nsec);
+        g_sleep_have_prev_delta = true;
+    }
+    g_sleep_prev_wake_irqs = y1_input_read_wake_irq_count();
+    g_sleep_have_wake_irqs = true;
+}
+
 static void enter_screen_off(void)
 {
     if (g_screen_off) return;
@@ -1543,7 +1564,7 @@ static void enter_screen_off(void)
 
     struct player_status st;
     player_get_status(&st);
-    bool keep_awake = st.playing || player_is_rx_active();
+    bool keep_awake = st.playing || player_is_rx_active() || y1_fm_is_powered();
     if (keep_awake) {
         /* Keep audio playing smoothly when screen turns off; clamp wired playback to 390MHz single-core */
         y1_power_set_idle_sleep(false);
@@ -1554,9 +1575,10 @@ static void enter_screen_off(void)
         if (bt_stream)
             update_cpu_power_state(false, true);
     } else {
-        player_wait_audio_closed(200);
+        player_wait_audio_closed(500);
         y1_cpu_set_screen_off_clamp(true);
         invalidate_cpu_cache();
+        capture_pre_sleep_baseline();
         y1_power_set_idle_sleep(true);
     }
 }
@@ -1568,6 +1590,8 @@ static void exit_screen_off(const struct player_status *st)
     if (!g_screen_off) return;
     y1_mod_publish_int("sleep.exit", "sleeping", 0);
     g_screen_off = false;
+    g_sleep_have_prev_delta = false;
+    g_sleep_have_wake_irqs = false;
     g_last_activity_ms = now_ms();
     y1_power_set_idle_sleep(false);
     y1_cpu_set_screen_off_clamp(false);
@@ -2642,7 +2666,9 @@ static void format_star_rating(uint8_t rating, char *buf, size_t len)
 static int current_list_count(void)
 {
     if (g_screen == SCR_COVERFLOW) return g_db.album_count;
+    if (g_screen == SCR_PHOTO_ALBUMS) return 1 + photos_album_count();
     if (g_screen == SCR_PHOTOS) return photos_count();
+    if (g_screen == SCR_VIDEOS_MENU) return 4;
     if (g_screen == SCR_VIDEOS) return videos_count();
     if (g_screen == SCR_SONGS) return g_db.track_count;
     if (g_screen == SCR_ARTISTS) return g_db.artist_count;
@@ -2689,7 +2715,16 @@ static void render_list_screen(const struct player_status *st, int ox)
     else if (g_screen == SCR_ALBUMS) { hdr = TR_ID(STR_ALBUMS); ico = "disc-3"; }
     else if (g_screen == SCR_PLAYLISTS) { hdr = TR_ID(STR_PLAYLISTS); ico = "list-music"; }
     else if (g_screen == SCR_FAV_RATINGS) { hdr = TR("Ratings", "별점"); ico = "heart"; }
-    else if (g_screen == SCR_VIDEOS) { hdr = TR_ID(STR_VIDEOS); ico = "film"; }
+    else if (g_screen == SCR_PHOTO_ALBUMS) { hdr = TR_ID(STR_PHOTOS); ico = "images"; }
+    else if (g_screen == SCR_VIDEOS_MENU) { hdr = TR_ID(STR_VIDEOS); ico = "film"; }
+    else if (g_screen == SCR_VIDEOS) {
+        int vf = videos_get_category_filter();
+        if (vf == VID_CAT_MOVIE) hdr = TR("Movies", "영화");
+        else if (vf == VID_CAT_TVSHOW) hdr = TR("TV Shows", "TV 프로그램");
+        else if (vf == VID_CAT_MUSICVID) hdr = TR("Music Videos", "뮤직 비디오");
+        else hdr = TR_ID(STR_VIDEOS);
+        ico = "film";
+    }
     else if (g_screen == SCR_FILTERED_SONGS) { hdr = g_filter_title; ico = "music"; }
     else if (g_screen == SCR_QUEUE) { hdr = TR_ID(STR_QUEUE); ico = "list-ordered"; }
     else if (g_screen == SCR_SETTINGS) { hdr = TR_ID(STR_SETTINGS); ico = "settings"; }
@@ -2891,6 +2926,22 @@ static void render_list_screen(const struct player_status *st, int ox)
             char sub[32];
             format_count(sub, sizeof(sub), count_fav_rating_cat(idx), "Song", "Songs", "%d곡");
             gfx_draw_text(x + 14, y + 48, sub, 24.0f, UI_FONT_REGULAR, sub_fg);
+            if (sel) gfx_draw_ipod_chevron(x + w - 22, y + (row_h - 17) / 2, 0xFFFFFFFFU);
+        } else if (g_screen == SCR_PHOTO_ALBUMS) {
+            uint32_t fg = sel ? COL_SEL_TEXT : COL_TEXT;
+            const char *aname = (idx == 0) ? TR("All Photos", "모든 사진") : photos_album_name(idx - 1);
+            gfx_draw_text_ellipsize(x + 14, y + (row_h - 32) / 2, w - 48, aname, 30.0f, UI_FONT_SEMIBOLD, fg);
+            if (sel) gfx_draw_ipod_chevron(x + w - 22, y + (row_h - 17) / 2, 0xFFFFFFFFU);
+        } else if (g_screen == SCR_VIDEOS_MENU) {
+            uint32_t fg = sel ? COL_SEL_TEXT : COL_TEXT;
+            const char *vlabels[4] = {
+                TR("Movies", "영화"),
+                TR("TV Shows", "TV 프로그램"),
+                TR("Music Videos", "뮤직 비디오"),
+                TR("All Videos", "모든 동영상")
+            };
+            int vi_idx = (idx >= 0 && idx < 4) ? idx : 3;
+            gfx_draw_text_ellipsize(x + 14, y + (row_h - 32) / 2, w - 48, vlabels[vi_idx], 30.0f, UI_FONT_SEMIBOLD, fg);
             if (sel) gfx_draw_ipod_chevron(x + w - 22, y + (row_h - 17) / 2, 0xFFFFFFFFU);
         } else if (g_screen == SCR_VIDEOS) {
             uint32_t fg = sel ? COL_SEL_TEXT : COL_TEXT;
@@ -4386,7 +4437,9 @@ static void render_photos_grid(const struct player_status *st, int ox)
     gfx_reset_clip();
     gfx_fill_rect(ox, 0, UI_W, UI_H, 0xFF000000U);
     gfx_fill_vgrad(ox, 0, UI_W, 30, 0xFF3E4652U, 0xFF1E242CU);
-    const char *ptitle = TR("All Photos", "모든 사진");
+    int cur_alb = photos_current_album();
+    const char *ptitle = (cur_alb >= 0) ? photos_album_name(cur_alb) : TR("All Photos", "모든 사진");
+    if (!ptitle || !ptitle[0]) ptitle = TR("All Photos", "모든 사진");
     int ptw = gfx_text_width(ptitle, 22.0f, UI_FONT_SEMIBOLD);
     gfx_draw_text((UI_W - ptw) / 2 + ox, 3, ptitle, 22.0f, UI_FONT_SEMIBOLD, 0xFFFFFFFFU);
     gfx_draw_battery_icon_mono(UI_W - 46 + ox, 5, g_cached_bat_pct, g_cached_bat_chg, 0xFFFFFFFFU);
@@ -5038,8 +5091,24 @@ static void handle_short_select(const struct player_status *st)
 
     if (g_screen == SCR_HOME) {
         if (g_home_sel == 0) push_screen(SCR_MUSIC_MENU);
-        else if (g_home_sel == 1) { videos_scan(); push_screen(SCR_VIDEOS); }
-        else if (g_home_sel == 2) { photos_scan(); push_screen(SCR_PHOTOS); }
+        else if (g_home_sel == 1) {
+            videos_scan();
+            if (g_use_ipod_db) {
+                push_screen(SCR_VIDEOS_MENU);
+            } else {
+                videos_set_category_filter(-1);
+                push_screen(SCR_VIDEOS);
+            }
+        }
+        else if (g_home_sel == 2) {
+            photos_scan();
+            if (photos_album_count() > 0) {
+                push_screen(SCR_PHOTO_ALBUMS);
+            } else {
+                photos_select_album(-1);
+                push_screen(SCR_PHOTOS);
+            }
+        }
         else if (g_home_sel == 3) open_audiobooks();
         else if (g_home_sel == 4) { push_screen(SCR_EXTRAS); }
         else if (g_home_sel == 5) { push_screen(SCR_SETTINGS); }
@@ -5076,7 +5145,16 @@ static void handle_short_select(const struct player_status *st)
     int total = current_list_count();
     if (total <= 0) return;
 
-    if (g_screen == SCR_PHOTOS) {
+    if (g_screen == SCR_PHOTO_ALBUMS) {
+        photos_select_album(g_list_sel == 0 ? -1 : (g_list_sel - 1));
+        push_screen(SCR_PHOTOS);
+    } else if (g_screen == SCR_VIDEOS_MENU) {
+        if (g_list_sel == 0) videos_set_category_filter(VID_CAT_MOVIE);
+        else if (g_list_sel == 1) videos_set_category_filter(VID_CAT_TVSHOW);
+        else if (g_list_sel == 2) videos_set_category_filter(VID_CAT_MUSICVID);
+        else videos_set_category_filter(-1);
+        push_screen(SCR_VIDEOS);
+    } else if (g_screen == SCR_PHOTOS) {
         g_photo_idx = g_list_sel;
         g_photo_zoom = 1.0f;
         g_photo_slideshow = false;
@@ -6339,7 +6417,7 @@ int main(void)
         } else if (g_mfb_clicks > 0 || g_menu_pending)
             wait_ms = 25;
         else if (g_screen_off)
-            wait_ms = (st.playing || player_is_rx_active()) ? 1000 : (y1_power_is_mem_suspended() ? 50 : 200);
+            wait_ms = (st.playing || player_is_rx_active() || y1_fm_is_powered()) ? 1000 : 5000;
         else if (dirty || anim_pending)
             wait_ms = (last_render_dur_ms < 15) ? (16 - (int)last_render_dur_ms) : 1;
         else if (g_sel_held && !g_sel_long_fired)
@@ -6484,10 +6562,6 @@ int main(void)
         /* Detect resume from kernel mem suspend and also ensure idle mem suspend
          * is entered if playback paused/ended while the screen was already off. */
         if (g_screen_off) {
-            static bool have_prev_delta = false;
-            static int64_t prev_delta_ns = 0;
-            static bool have_wake_irqs = false;
-            static unsigned long prev_wake_irqs = 0;
             bool mem_resumed = false;
             struct timespec rt, mt;
             if (clock_gettime(CLOCK_REALTIME, &rt) == 0 &&
@@ -6495,11 +6569,11 @@ int main(void)
                 int64_t delta_ns =
                     ((int64_t)rt.tv_sec - (int64_t)mt.tv_sec) * 1000000000LL +
                     ((int64_t)rt.tv_nsec - (int64_t)mt.tv_nsec);
-                if (have_prev_delta && (delta_ns - prev_delta_ns) > 200000000LL) {
+                if (g_sleep_have_prev_delta && (delta_ns - g_sleep_prev_delta_ns) > 200000000LL) {
                     mem_resumed = true;
                 }
-                prev_delta_ns = delta_ns;
-                have_prev_delta = true;
+                g_sleep_prev_delta_ns = delta_ns;
+                g_sleep_have_prev_delta = true;
             }
             if (mem_resumed) {
                 /* Hold wakelock & disable autosleep BEFORE checking debounce/IRQs so
@@ -6520,10 +6594,10 @@ int main(void)
                         break;
                     }
                 }
-                if (!woke && have_wake_irqs) {
+                if (!woke && g_sleep_have_wake_irqs) {
                     unsigned long cur_irqs = y1_input_read_wake_irq_count();
-                    if (cur_irqs != prev_wake_irqs) {
-                        prev_wake_irqs = cur_irqs;
+                    if (cur_irqs != g_sleep_prev_wake_irqs) {
+                        g_sleep_prev_wake_irqs = cur_irqs;
                         woke = true;
                         woke_btn = Y1_BTN_SELECT;
                     }
@@ -6536,18 +6610,17 @@ int main(void)
                     dirty = false;
                 }
             } else {
-                prev_wake_irqs = y1_input_read_wake_irq_count();
-                have_wake_irqs = true;
+                g_sleep_prev_wake_irqs = y1_input_read_wake_irq_count();
+                g_sleep_have_wake_irqs = true;
             }
             if (g_screen_off && !g_usb_active) {
                 player_get_status(&st);
                 if (!st.playing && !player_is_rx_active() && !y1_fm_is_powered()) {
                     if (mem_resumed || !y1_power_is_mem_suspended()) {
-                        player_wait_audio_closed(300);
+                        player_wait_audio_closed(500);
                         y1_cpu_set_screen_off_clamp(true);
                         invalidate_cpu_cache();
-                        prev_wake_irqs = y1_input_read_wake_irq_count();
-                        have_wake_irqs = true;
+                        capture_pre_sleep_baseline();
                         y1_power_set_idle_sleep(true);
                     }
                 }
