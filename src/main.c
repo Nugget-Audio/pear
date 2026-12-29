@@ -828,24 +828,9 @@ static bool toast_anim_active(void)
     return ((now - g_toast_start_ms) < 200ULL || (g_toast_until_ms - now) < 220ULL);
 }
 
-static int g_cur_dual_core = -1;
-
 static void update_cpu_power_state(bool ui_burst, bool bt_stream)
 {
-    /* 3-tier power policy:
-     * - UI active/animating: Dynamic + Dual-Core for 60fps UI
-     * - BT streaming at idle/screen-off: Dynamic + Single-Core (Core 1 OFF)
-     * - Idle: Powersave (390MHz) + Single-Core */
-    int target_mode = (ui_burst || bt_stream) ? Y1_CPU_MODE_DYNAMIC : Y1_CPU_MODE_POWERSAVE;
-    int target_dual = ui_burst ? 1 : 0;
-    if (target_dual != g_cur_dual_core) {
-        g_cur_dual_core = target_dual;
-        y1_cpu_set_dual_core(target_dual != 0);
-    }
-    if (target_mode != g_cur_cpu_mode) {
-        g_cur_cpu_mode = target_mode;
-        y1_cpu_set_mode(target_mode);
-    }
+    y1_cpu_set_workload_hint(ui_burst, bt_stream);
 }
 
 static bool     g_vol_save_pending = false;
@@ -861,7 +846,6 @@ static void schedule_volume_save(void)
 static void invalidate_cpu_cache(void)
 {
     g_cur_cpu_mode = -1;
-    g_cur_dual_core = -1;
 }
 
 static void apply_base_low_power(void)
@@ -1559,17 +1543,25 @@ static void capture_pre_sleep_baseline(void)
     g_sleep_have_wake_irqs = true;
 }
 
+static uint64_t g_screen_off_entered_ms = 0;
+
 static void enter_screen_off(void)
 {
     if (g_screen_off) return;
     y1_mod_publish_int("sleep.enter", "sleeping", 1);
     save_resume_state();
     g_screen_off = true;
+    g_screen_off_entered_ms = now_ms();
     g_sel_held = false;
     g_sel_long_fired = false;
 
     fade_backlight(g_brightness, 0);
     y1_display_enter_early_suspend();
+    {
+        struct y1_input_event fl;
+        while (y1_input_poll(&fl, 0) > 0) {}
+    }
+    g_screen_off_entered_ms = now_ms();
 
     struct player_status st;
     player_get_status(&st);
@@ -6112,16 +6104,21 @@ int main(void)
             g_usb_was_online = usb_now;
 
             bool jack_now = y1_jack_is_inserted();
-            if (g_jack_was_inserted && !jack_now && !y1_bt_is_connected()) {
-                struct player_status pst;
-                player_get_status(&pst);
-                if (pst.playing) {
-                    player_pause();
-                    save_resume_state();
-                    show_toast(TR_ID(STR_HEADPHONES_UNPLUGGED), 1600);
-                    dirty = true;
+            if (g_jack_was_inserted && !jack_now) {
+                y1_audio_on_jack_unplug();
+                if (!y1_bt_is_connected()) {
+                    struct player_status pst;
+                    player_get_status(&pst);
+                    if (pst.playing) {
+                        player_pause();
+                        save_resume_state();
+                        show_toast(TR_ID(STR_HEADPHONES_UNPLUGGED), 1600);
+                        dirty = true;
+                    }
+                    g_safe_vol_acked = false;
                 }
-                g_safe_vol_acked = false;
+            } else if (!g_jack_was_inserted && jack_now) {
+                y1_audio_on_jack_settled();
             }
             g_jack_was_inserted = jack_now;
 
@@ -6516,7 +6513,9 @@ int main(void)
                             continue;
                         }
                     }
-                    if (ev.button != Y1_BTN_NONE && ev.value == 1) {
+                    if (ev.button != Y1_BTN_NONE && ev.value == 1 &&
+                        ev.button != Y1_BTN_SCROLL_FWD && ev.button != Y1_BTN_SCROLL_BACK &&
+                        (now_ms() - g_screen_off_entered_ms) >= 400ULL) {
                         player_get_status(&st);
                         exit_screen_off(&st);
                         if (ev.button == Y1_BTN_SELECT)

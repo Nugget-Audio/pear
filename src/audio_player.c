@@ -1067,7 +1067,9 @@ static void *audio_worker(void *arg)
         seek_delta = g_seek_req_ms;
         g_has_seek_req = false;
         g_seek_req_ms = 0;
-        vol_pct = g_volume_pct;
+        vol_pct = (y1_audio_get_active_route() == Y1_AUDIO_ROUTE_SPEAKER)
+                  ? y1_audio_get_speaker_volume_pct()
+                  : g_volume_pct;
         if (g_queue && g_queue_len > 0 && g_queue_pos >= 0 && g_queue_pos < g_queue_len)
             tr_idx = g_queue[g_queue_pos];
         planned_next_pos = peek_next_pos_locked();
@@ -1750,16 +1752,22 @@ void player_seek_delta_ms(int delta_ms)
 
 void player_set_volume(int vol_pct)
 {
-    pthread_mutex_lock(&g_mtx);
     if (vol_pct < 0) vol_pct = 0;
     if (vol_pct > 100) vol_pct = 100;
+    if (y1_audio_get_active_route() == Y1_AUDIO_ROUTE_SPEAKER) {
+        y1_audio_set_speaker_volume_pct(vol_pct);
+        return;
+    }
+    pthread_mutex_lock(&g_mtx);
     bool changed = (g_volume_pct != vol_pct);
     g_volume_pct = vol_pct;
     apply_hw_volume(g_volume_pct);
     pthread_mutex_unlock(&g_mtx);
-    if (changed && y1_bt_is_connected()) {
-        uint8_t abs_vol = (uint8_t)((vol_pct * 127 + 50) / 100);
-        y1_bt_set_absolute_volume(abs_vol);
+    if (y1_bt_is_connected()) {
+        if (changed)
+            y1_audio_set_route_volume_pct(Y1_AUDIO_ROUTE_BLUETOOTH, vol_pct);
+    } else {
+        y1_audio_set_route_volume_pct(Y1_AUDIO_ROUTE_HEADPHONE, vol_pct);
     }
 }
 
@@ -1775,6 +1783,13 @@ void player_sync_bt_volume(int vol_pct)
 
 void player_adjust_volume(int delta_pct)
 {
+    if (y1_audio_get_active_route() == Y1_AUDIO_ROUTE_SPEAKER) {
+        int sv = y1_audio_get_speaker_volume_pct() + delta_pct;
+        if (sv < 0) sv = 0;
+        if (sv > 100) sv = 100;
+        y1_audio_set_speaker_volume_pct(sv);
+        return;
+    }
     pthread_mutex_lock(&g_mtx);
     int old_vol = g_volume_pct;
     g_volume_pct += delta_pct;
@@ -1783,9 +1798,11 @@ void player_adjust_volume(int delta_pct)
     int new_vol = g_volume_pct;
     apply_hw_volume(g_volume_pct);
     pthread_mutex_unlock(&g_mtx);
-    if (new_vol != old_vol && y1_bt_is_connected()) {
-        uint8_t abs_vol = (uint8_t)((new_vol * 127 + 50) / 100);
-        y1_bt_set_absolute_volume(abs_vol);
+    if (y1_bt_is_connected()) {
+        if (new_vol != old_vol)
+            y1_audio_set_route_volume_pct(Y1_AUDIO_ROUTE_BLUETOOTH, new_vol);
+    } else {
+        y1_audio_set_route_volume_pct(Y1_AUDIO_ROUTE_HEADPHONE, new_vol);
     }
 }
 
@@ -1882,7 +1899,9 @@ void player_get_status(struct player_status *out)
     out->playing    = g_playing;
     out->pos_ms     = g_pos_ms;
     out->dur_ms     = g_dur_ms;
-    out->volume_pct = g_volume_pct;
+    out->volume_pct = (y1_audio_get_active_route() == Y1_AUDIO_ROUTE_SPEAKER)
+                      ? y1_audio_get_speaker_volume_pct()
+                      : g_volume_pct;
     out->shuffle      = g_shuffle;
     out->shuffle_mode = g_shuffle_mode;
     out->repeat     = g_repeat;
