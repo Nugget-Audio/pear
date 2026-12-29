@@ -7,7 +7,10 @@
 #include <string.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 #include <iconv.h>
 
 #define STR_SLAB_CAP (256 * 1024)
@@ -122,16 +125,25 @@ static int cmp_group(const void *a, const void *b)
     return strcasecmp(ga->name, gb->name);
 }
 
+static bool is_various_artists_str(const char *s)
+{
+    return s && (strcasecmp(s, "Various Artists") == 0 ||
+                 strcasecmp(s, "Various") == 0 ||
+                 strcasecmp(s, "VA") == 0);
+}
+
 static int cmp_album_group_artist(const void *a, const void *b)
 {
     const struct ipod_group *ga = (const struct ipod_group *)a;
     const struct ipod_group *gb = (const struct ipod_group *)b;
-    const char *aa = (g_sort_db && ga->first_track_idx >= 0 && ga->first_track_idx < g_sort_db->track_count &&
-                      g_sort_db->tracks[ga->first_track_idx].artist[0])
-                         ? g_sort_db->tracks[ga->first_track_idx].artist : "";
-    const char *ab = (g_sort_db && gb->first_track_idx >= 0 && gb->first_track_idx < g_sort_db->track_count &&
-                      g_sort_db->tracks[gb->first_track_idx].artist[0])
-                         ? g_sort_db->tracks[gb->first_track_idx].artist : "";
+    const char *aa = ga->is_compilation ? "Various Artists"
+        : ((g_sort_db && ga->first_track_idx >= 0 && ga->first_track_idx < g_sort_db->track_count &&
+            g_sort_db->tracks[ga->first_track_idx].artist[0])
+               ? g_sort_db->tracks[ga->first_track_idx].artist : "");
+    const char *ab = gb->is_compilation ? "Various Artists"
+        : ((g_sort_db && gb->first_track_idx >= 0 && gb->first_track_idx < g_sort_db->track_count &&
+            g_sort_db->tracks[gb->first_track_idx].artist[0])
+               ? g_sort_db->tracks[gb->first_track_idx].artist : "");
     int c = strcasecmp(aa, ab);
     if (c != 0) return c;
     return strcasecmp(ga->name, gb->name);
@@ -141,7 +153,9 @@ static int cmp_track(const void *a, const void *b)
 {
     const struct ipod_track *ta = (const struct ipod_track *)a;
     const struct ipod_track *tb = (const struct ipod_track *)b;
-    int c = strcasecmp(ta->artist, tb->artist);
+    const char *aa = ta->is_compilation ? "Various Artists" : ta->artist;
+    const char *ab = tb->is_compilation ? "Various Artists" : tb->artist;
+    int c = strcasecmp(aa, ab);
     if (c != 0) return c;
     c = strcasecmp(ta->album, tb->album);
     if (c != 0) return c;
@@ -199,9 +213,10 @@ static void build_groups_hash(const struct ipod_db *db, bool is_album,
     int cnt = 0;
     uint32_t mask = (uint32_t)(ht_cap - 1);
     for (int i = 0; i < db->track_count; i++) {
+        bool tr_comp = db->tracks[i].is_compilation;
         const char *name = is_album
             ? (db->tracks[i].album[0] ? db->tracks[i].album : "Unknown Album")
-            : (db->tracks[i].artist[0] ? db->tracks[i].artist : "Unknown Artist");
+            : (tr_comp ? "Compilations" : (db->tracks[i].artist[0] ? db->tracks[i].artist : "Unknown Artist"));
         uint32_t slot = hash_str_ci(name) & mask;
         int found = -1;
         while (ht[slot] >= 0) {
@@ -213,6 +228,7 @@ static void build_groups_hash(const struct ipod_db *db, bool is_album,
         }
         if (found >= 0) {
             arr[found].track_count++;
+            if (tr_comp) arr[found].is_compilation = true;
         } else if (cnt < DB_MAX_GROUPS) {
             if (cnt >= arr_cap) {
                 int nc = arr_cap * 2;
@@ -244,6 +260,7 @@ static void build_groups_hash(const struct ipod_db *db, bool is_album,
             snprintf(arr[cnt].name, sizeof(arr[0].name), "%s", name);
             arr[cnt].track_count = 1;
             arr[cnt].first_track_idx = i;
+            arr[cnt].is_compilation = tr_comp;
             ht[slot] = cnt;
             cnt++;
         }
@@ -262,10 +279,47 @@ static void build_groups_hash(const struct ipod_db *db, bool is_album,
     *out_cnt = cnt;
 }
 
+static void propagate_album_compilations(struct ipod_db *db)
+{
+    if (db->album_count <= 0 || db->track_count <= 0) return;
+    bool any_comp = false;
+    for (int i = 0; i < db->album_count; i++) {
+        if (db->albums[i].is_compilation) { any_comp = true; break; }
+    }
+    if (!any_comp) return;
+
+    int ht_cap = 256;
+    while (ht_cap < db->album_count * 2 && ht_cap < DB_MAX_GROUPS * 2) ht_cap *= 2;
+    int *ht = malloc(sizeof(int) * (size_t)ht_cap);
+    if (!ht) return;
+    for (int i = 0; i < ht_cap; i++) ht[i] = -1;
+    uint32_t mask = (uint32_t)(ht_cap - 1);
+    for (int i = 0; i < db->album_count; i++) {
+        if (!db->albums[i].is_compilation) continue;
+        uint32_t slot = hash_str_ci(db->albums[i].name) & mask;
+        while (ht[slot] >= 0) slot = (slot + 1) & mask;
+        ht[slot] = i;
+    }
+    for (int i = 0; i < db->track_count; i++) {
+        if (db->tracks[i].is_compilation) continue;
+        const char *alb = db->tracks[i].album[0] ? db->tracks[i].album : "Unknown Album";
+        uint32_t slot = hash_str_ci(alb) & mask;
+        while (ht[slot] >= 0) {
+            if (strcasecmp(db->albums[ht[slot]].name, alb) == 0) {
+                db->tracks[i].is_compilation = true;
+                break;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+    free(ht);
+}
+
 static void build_groups(struct ipod_db *db)
 {
-    build_groups_hash(db, false, &db->artists, &db->artist_count);
     build_groups_hash(db, true,  &db->albums,  &db->album_count);
+    propagate_album_compilations(db);
+    build_groups_hash(db, false, &db->artists, &db->artist_count);
 }
 
 static bool has_audio_ext(const char *name)
@@ -273,7 +327,7 @@ static bool has_audio_ext(const char *name)
     const char *dot = strrchr(name, '.');
     if (!dot) return false;
     static const char *const exts[] = {
-        ".mp3", ".m4a", ".m4b", ".aac", ".flac",
+        ".mp3", ".m4a", ".m4b", ".aac", ".mp4", ".flac",
         ".wav", ".aiff", ".aif", ".wma", ".opus", ".ogg",
         NULL
     };
@@ -300,7 +354,8 @@ static void parse_m4a_ilst_buf(const uint8_t *buf, size_t len,
                                char *album, size_t alsz,
                                char *genre, size_t gsz,
                                uint16_t *year_out,
-                               uint16_t *track_num_out)
+                               uint16_t *track_num_out,
+                               bool *comp_out)
 {
     size_t pos = 0;
     while (pos + 8 <= len) {
@@ -317,6 +372,8 @@ static void parse_m4a_ilst_buf(const uint8_t *buf, size_t len,
                 if (memcmp(tag, "trkn", 4) == 0 && csz >= 20 && track_num_out) {
                     uint16_t tn = ((uint16_t)buf[cp + 18] << 8) | (uint16_t)buf[cp + 19];
                     if (tn > 0) *track_num_out = tn;
+                } else if (memcmp(tag, "cpil", 4) == 0 && csz >= 17 && comp_out) {
+                    if (buf[cp + 16] != 0) *comp_out = true;
                 } else if (dtype == 1) { /* UTF-8 text */
                     size_t slen = csz - 16;
                     const char *s = (const char *)(buf + cp + 16);
@@ -326,6 +383,11 @@ static void parse_m4a_ilst_buf(const uint8_t *buf, size_t len,
                     } else if (memcmp(tag, "\xA9" "ART", 4) == 0 && slen > 0) {
                         size_t n = slen < arsz - 1 ? slen : arsz - 1;
                         memcpy(artist, s, n); artist[n] = '\0';
+                    } else if (memcmp(tag, "aART", 4) == 0 && slen > 0 && comp_out) {
+                        char aabuf[96];
+                        size_t n = slen < sizeof(aabuf) - 1 ? slen : sizeof(aabuf) - 1;
+                        memcpy(aabuf, s, n); aabuf[n] = '\0';
+                        if (is_various_artists_str(aabuf)) *comp_out = true;
                     } else if (memcmp(tag, "\xA9" "alb", 4) == 0 && slen > 0) {
                         size_t n = slen < alsz - 1 ? slen : alsz - 1;
                         memcpy(album, s, n); album[n] = '\0';
@@ -353,7 +415,8 @@ static bool scan_m4a_atoms(FILE *f, uint64_t end_off, int depth,
                            char *album, size_t alsz,
                            char *genre, size_t gsz,
                            uint16_t *year_out,
-                           uint16_t *track_num_out)
+                           uint16_t *track_num_out,
+                           bool *comp_out)
 {
     if (depth > 6) return false;
     while (1) {
@@ -375,11 +438,11 @@ static bool scan_m4a_atoms(FILE *f, uint64_t end_off, int depth,
         uint64_t next = cur + sz;
 
         if (memcmp(h + 4, "moov", 4) == 0 || memcmp(h + 4, "udta", 4) == 0) {
-            if (scan_m4a_atoms(f, next, depth + 1, title, tsz, artist, arsz, album, alsz, genre, gsz, year_out, track_num_out))
+            if (scan_m4a_atoms(f, next, depth + 1, title, tsz, artist, arsz, album, alsz, genre, gsz, year_out, track_num_out, comp_out))
                 return true;
         } else if (memcmp(h + 4, "meta", 4) == 0) {
             if (fseeko(f, (off_t)(cur + hdr + 4), SEEK_SET) == 0) {
-                if (scan_m4a_atoms(f, next, depth + 1, title, tsz, artist, arsz, album, alsz, genre, gsz, year_out, track_num_out))
+                if (scan_m4a_atoms(f, next, depth + 1, title, tsz, artist, arsz, album, alsz, genre, gsz, year_out, track_num_out, comp_out))
                     return true;
             }
         } else if (memcmp(h + 4, "ilst", 4) == 0) {
@@ -388,7 +451,7 @@ static bool scan_m4a_atoms(FILE *f, uint64_t end_off, int depth,
                 uint8_t *ibuf = malloc((size_t)ilen);
                 if (ibuf) {
                     if (fread(ibuf, 1, (size_t)ilen, f) == (size_t)ilen)
-                        parse_m4a_ilst_buf(ibuf, (size_t)ilen, title, tsz, artist, arsz, album, alsz, genre, gsz, year_out, track_num_out);
+                        parse_m4a_ilst_buf(ibuf, (size_t)ilen, title, tsz, artist, arsz, album, alsz, genre, gsz, year_out, track_num_out, comp_out);
                     free(ibuf);
                 }
             }
@@ -402,14 +465,14 @@ static bool scan_m4a_atoms(FILE *f, uint64_t end_off, int depth,
 static void read_m4a_tags(const char *path, char *title, size_t tsz,
                           char *artist, size_t arsz, char *album, size_t alsz,
                           char *genre, size_t gsz, uint16_t *year_out,
-                          uint16_t *track_num_out)
+                          uint16_t *track_num_out, bool *comp_out)
 {
     FILE *f = fopen(path, "rb");
     if (!f) return;
     if (fseeko(f, 0, SEEK_END) == 0) {
         off_t sz = ftello(f);
         if (sz > 16 && fseeko(f, 0, SEEK_SET) == 0)
-            scan_m4a_atoms(f, (uint64_t)sz, 0, title, tsz, artist, arsz, album, alsz, genre, gsz, year_out, track_num_out);
+            scan_m4a_atoms(f, (uint64_t)sz, 0, title, tsz, artist, arsz, album, alsz, genre, gsz, year_out, track_num_out, comp_out);
     }
     fclose(f);
 }
@@ -567,7 +630,7 @@ static void decode_id3v2_text(const uint8_t *data, size_t len, char *out, size_t
 static void read_id3v2_tags(const char *path, char *title, size_t tsz,
                             char *artist, size_t arsz, char *album, size_t alsz,
                             char *genre, size_t gsz, uint16_t *year_out,
-                            uint16_t *track_num_out)
+                            uint16_t *track_num_out, bool *comp_out)
 {
     FILE *f = fopen(path, "rb");
     if (!f) return;
@@ -657,6 +720,14 @@ static void read_id3v2_tags(const char *path, char *title, size_t tsz,
             decode_id3v2_text(fdata, fsz, tmp, sizeof(tmp));
             int tn = atoi(tmp);
             if (tn > 0 && tn <= 9999) *track_num_out = (uint16_t)tn;
+        } else if (comp_out && (strcmp(fid, "TCMP") == 0 || strcmp(fid, "TCP") == 0)) {
+            char tmp[16] = "";
+            decode_id3v2_text(fdata, fsz, tmp, sizeof(tmp));
+            if (atoi(tmp) != 0) *comp_out = true;
+        } else if (comp_out && (strcmp(fid, "TPE2") == 0 || strcmp(fid, "TP2") == 0)) {
+            char tmp[96] = "";
+            decode_id3v2_text(fdata, fsz, tmp, sizeof(tmp));
+            if (is_various_artists_str(tmp)) *comp_out = true;
         }
         pos += fhdr + fsz;
     }
@@ -674,7 +745,8 @@ static void parse_vorbis_comment_buf(const uint8_t *buf, size_t len,
                                      char *album, size_t alsz,
                                      char *genre, size_t gsz,
                                      uint16_t *year_out,
-                                     uint16_t *track_num_out)
+                                     uint16_t *track_num_out,
+                                     bool *comp_out)
 {
     if (len < 8) return;
     uint32_t vlen = rd32_le(buf);
@@ -721,6 +793,17 @@ static void parse_vorbis_comment_buf(const uint8_t *buf, size_t len,
             memcpy(tbuf, val, n); tbuf[n] = '\0';
             int tn = atoi(tbuf);
             if (tn > 0 && tn <= 9999) *track_num_out = (uint16_t)tn;
+        } else if (comp_out && ((klen == 11 && strncasecmp(s, "COMPILATION", 11) == 0) ||
+                                (klen == 4 && strncasecmp(s, "TCMP", 4) == 0))) {
+            if ((vslen >= 1 && val[0] == '1') ||
+                (vslen == 4 && strncasecmp(val, "true", 4) == 0))
+                *comp_out = true;
+        } else if (comp_out && ((klen == 11 && strncasecmp(s, "ALBUMARTIST", 11) == 0) ||
+                                (klen == 12 && strncasecmp(s, "ALBUM_ARTIST", 12) == 0))) {
+            char aabuf[96];
+            size_t n = vslen < sizeof(aabuf) - 1 ? vslen : sizeof(aabuf) - 1;
+            memcpy(aabuf, val, n); aabuf[n] = '\0';
+            if (is_various_artists_str(aabuf)) *comp_out = true;
         }
     }
 }
@@ -728,7 +811,7 @@ static void parse_vorbis_comment_buf(const uint8_t *buf, size_t len,
 static void read_flac_tags(const char *path, char *title, size_t tsz,
                            char *artist, size_t arsz, char *album, size_t alsz,
                            char *genre, size_t gsz, uint16_t *year_out,
-                           uint16_t *track_num_out, uint32_t *dur_ms_out)
+                           uint16_t *track_num_out, uint32_t *dur_ms_out, bool *comp_out)
 {
     FILE *f = fopen(path, "rb");
     if (!f) return;
@@ -759,7 +842,7 @@ static void read_flac_tags(const char *path, char *title, size_t tsz,
             uint8_t *buf = malloc(blen);
             if (buf) {
                 if (fread(buf, 1, blen, f) == blen)
-                    parse_vorbis_comment_buf(buf, blen, title, tsz, artist, arsz, album, alsz, genre, gsz, year_out, track_num_out);
+                    parse_vorbis_comment_buf(buf, blen, title, tsz, artist, arsz, album, alsz, genre, gsz, year_out, track_num_out, comp_out);
                 free(buf);
             }
             break;
@@ -772,7 +855,7 @@ static void read_flac_tags(const char *path, char *title, size_t tsz,
 static void read_ogg_opus_tags(const char *path, char *title, size_t tsz,
                                char *artist, size_t arsz, char *album, size_t alsz,
                                char *genre, size_t gsz, uint16_t *year_out,
-                               uint16_t *track_num_out)
+                               uint16_t *track_num_out, bool *comp_out)
 {
     FILE *f = fopen(path, "rb");
     if (!f) return;
@@ -782,11 +865,11 @@ static void read_ogg_opus_tags(const char *path, char *title, size_t tsz,
     if (got < 32) return;
     for (size_t i = 0; i + 8 < got; i++) {
         if (buf[i] == 0x03 && memcmp(buf + i + 1, "vorbis", 6) == 0) {
-            parse_vorbis_comment_buf(buf + i + 7, got - (i + 7), title, tsz, artist, arsz, album, alsz, genre, gsz, year_out, track_num_out);
+            parse_vorbis_comment_buf(buf + i + 7, got - (i + 7), title, tsz, artist, arsz, album, alsz, genre, gsz, year_out, track_num_out, comp_out);
             return;
         }
         if (memcmp(buf + i, "OpusTags", 8) == 0) {
-            parse_vorbis_comment_buf(buf + i + 8, got - (i + 8), title, tsz, artist, arsz, album, alsz, genre, gsz, year_out, track_num_out);
+            parse_vorbis_comment_buf(buf + i + 8, got - (i + 8), title, tsz, artist, arsz, album, alsz, genre, gsz, year_out, track_num_out, comp_out);
             return;
         }
     }
@@ -867,31 +950,36 @@ static void scan_dir_mp3(struct ipod_db *db, const char *dir_path, int depth, bo
             genre[0] = '\0';
 
             uint32_t dur_ms = 0;
+            bool is_comp = false;
             if (has_ext_ci(de->d_name, ".mp3")) {
                 read_id3v1_tags(full, title, sizeof(title), artist, sizeof(artist), album, sizeof(album), genre, sizeof(genre), &year, &track_num);
-                read_id3v2_tags(full, title, sizeof(title), artist, sizeof(artist), album, sizeof(album), genre, sizeof(genre), &year, &track_num);
+                read_id3v2_tags(full, title, sizeof(title), artist, sizeof(artist), album, sizeof(album), genre, sizeof(genre), &year, &track_num, &is_comp);
             } else if (has_ext_ci(de->d_name, ".m4a") || has_ext_ci(de->d_name, ".m4b") || has_ext_ci(de->d_name, ".mp4")) {
-                read_m4a_tags(full, title, sizeof(title), artist, sizeof(artist), album, sizeof(album), genre, sizeof(genre), &year, &track_num);
+                read_m4a_tags(full, title, sizeof(title), artist, sizeof(artist), album, sizeof(album), genre, sizeof(genre), &year, &track_num, &is_comp);
             } else if (has_ext_ci(de->d_name, ".flac")) {
-                read_flac_tags(full, title, sizeof(title), artist, sizeof(artist), album, sizeof(album), genre, sizeof(genre), &year, &track_num, &dur_ms);
+                read_flac_tags(full, title, sizeof(title), artist, sizeof(artist), album, sizeof(album), genre, sizeof(genre), &year, &track_num, &dur_ms, &is_comp);
             } else if (has_ext_ci(de->d_name, ".ogg") || has_ext_ci(de->d_name, ".opus")) {
-                read_ogg_opus_tags(full, title, sizeof(title), artist, sizeof(artist), album, sizeof(album), genre, sizeof(genre), &year, &track_num);
+                read_ogg_opus_tags(full, title, sizeof(title), artist, sizeof(artist), album, sizeof(album), genre, sizeof(genre), &year, &track_num, &is_comp);
             }
+            if (is_various_artists_str(artist))
+                is_comp = true;
 
             const char *fs_p = arena_strdup(db, full);
             const char *rb_p = (strncmp(fs_p, "/mnt/sdcard", 11) == 0) ? (fs_p + 11) : fs_p;
 
             struct ipod_track *tr = &db->tracks[db->track_count];
-            tr->track_id    = (uint32_t)(db->track_count + 1);
-            tr->title       = arena_strdup(db, title);
-            tr->artist      = arena_strdup(db, artist);
-            tr->album       = arena_strdup(db, album);
-            tr->genre       = arena_strdup(db, genre);
-            tr->fs_path     = fs_p;
-            tr->rb_path     = rb_p;
-            tr->duration_ms = dur_ms;
-            tr->track_num   = track_num;
-            tr->year        = year;
+            memset(tr, 0, sizeof(*tr));
+            tr->track_id       = (uint32_t)(db->track_count + 1);
+            tr->title          = arena_strdup(db, title);
+            tr->artist         = arena_strdup(db, artist);
+            tr->album          = arena_strdup(db, album);
+            tr->genre          = arena_strdup(db, genre);
+            tr->fs_path        = fs_p;
+            tr->rb_path        = rb_p;
+            tr->duration_ms    = dur_ms;
+            tr->track_num      = track_num;
+            tr->year           = year;
+            tr->is_compilation = is_comp;
             db->track_count++;
 
             if (ctx && ctx->cb && (db->track_count & 31) == 0) {
@@ -935,8 +1023,10 @@ void ipod_db_init(struct ipod_db *db)
 void ipod_db_free(struct ipod_db *db)
 {
     free(db->tracks);
-    free(db->artists);
-    free(db->albums);
+    if (!db->groups_mmapped) {
+        free(db->artists);
+        free(db->albums);
+    }
     for (int i = 0; i < db->playlist_count; i++)
         free(db->playlists[i].track_indices);
     struct ipod_str_slab *s = db->str_slabs;
@@ -945,6 +1035,8 @@ void ipod_db_free(struct ipod_db *db)
         free(s);
         s = nx;
     }
+    if (db->mmap_base && db->mmap_size > 0)
+        munmap(db->mmap_base, db->mmap_size);
     memset(db, 0, sizeof(*db));
 }
 
@@ -1116,7 +1208,7 @@ static bool load_itunesdb_stream(struct ipod_db *db, FILE *f, const char *db_pat
                         if (fread(chunk, 1, body_len, f) != body_len) break;
                     }
 
-                    char title[128] = "", artist[96] = "", album[96] = "", genre[64] = "", loc[384] = "";
+                    char title[128] = "", artist[96] = "", album[96] = "", genre[64] = "", loc[384] = "", album_artist[96] = "";
                     size_t mp = 0;
                     for (uint32_t m = 0; m < num_mhod && mp + 16 <= body_len; m++) {
                         if (memcmp(chunk + mp, "mhod", 4) != 0) break;
@@ -1128,6 +1220,7 @@ static bool load_itunesdb_stream(struct ipod_db *db, FILE *f, const char *db_pat
                         else if (mhod_type == 3) parse_mhod_string(chunk + mp, mhod_len, album, sizeof(album));
                         else if (mhod_type == 4) parse_mhod_string(chunk + mp, mhod_len, artist, sizeof(artist));
                         else if (mhod_type == 5) parse_mhod_string(chunk + mp, mhod_len, genre, sizeof(genre));
+                        else if (mhod_type == 22) parse_mhod_string(chunk + mp, mhod_len, album_artist, sizeof(album_artist));
                         mp += mhod_len;
                     }
 
@@ -1157,8 +1250,11 @@ static bool load_itunesdb_stream(struct ipod_db *db, FILE *f, const char *db_pat
                             struct ipod_track *tr = &db->tracks[db->track_count];
                             memset(tr, 0, sizeof(*tr));
                             uint32_t y = (mhit_hdr >= 56) ? rd32(mhit_head + 52) : 0;
-                            tr->track_id    = rd32(mhit_head + 16);
-                            tr->rating      = (mhit_head[31] <= 100) ? mhit_head[31] : 0;
+                            tr->track_id       = rd32(mhit_head + 16);
+                            tr->is_compilation = (mhit_head[30] != 0) ||
+                                                 is_various_artists_str(album_artist) ||
+                                                 is_various_artists_str(artist);
+                            tr->rating         = (mhit_head[31] <= 100) ? mhit_head[31] : 0;
                             tr->year        = (y >= 1000 && y <= 2999) ? (uint16_t)y : 0;
                             tr->duration_ms = rd32(mhit_head + 40);
                             tr->track_num   = (uint16_t)rd32(mhit_head + 44);
@@ -1279,22 +1375,380 @@ static bool load_itunesdb_stream(struct ipod_db *db, FILE *f, const char *db_pat
     return db->track_count > 0;
 }
 
-bool ipod_db_load(struct ipod_db *db, bool use_ipod_db, ipod_db_progress_cb cb, void *user)
+/* =========================================================================
+ * Persistent Disk-Backed File DB Cache (/mnt/sdcard/.system/file_db.bin)
+ * Stores scanned file metadata on disk and mmaps string pool + group tables
+ * read-only so large libraries don't exhaust RAM or rescan on every boot.
+ * ========================================================================= */
+#define FILE_DB_PATH     "/mnt/sdcard/.system/file_db.bin"
+#define FILE_DB_TMP_PATH "/mnt/sdcard/.system/file_db.bin.tmp"
+#define FILE_DB_MAGIC    0x31424446U /* "FDB1" */
+#define FILE_DB_VERSION  2U
+
+struct file_db_header {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t track_count;
+    uint32_t artist_count;
+    uint32_t album_count;
+    uint32_t reserved;
+    int64_t  music_mtime;
+    int64_t  sdcard_mtime;
+    uint64_t tracks_offset;
+    uint64_t artists_offset;
+    uint64_t albums_offset;
+    uint64_t strings_offset;
+    uint64_t strings_size;
+    uint64_t total_size;
+};
+
+struct file_db_track_disk {
+    uint32_t track_id;
+    uint32_t title_off;
+    uint32_t artist_off;
+    uint32_t album_off;
+    uint32_t genre_off;
+    uint32_t fs_path_off;
+    uint32_t rb_path_off;
+    uint32_t duration_ms;
+    uint16_t track_num;
+    uint16_t year;
+    uint8_t  rating;
+    uint8_t  flags;
+    uint16_t reserved;
+    uint32_t play_count;
+    uint32_t last_played_mac;
+    uint32_t skip_count;
+    uint32_t last_skipped_mac;
+    uint32_t bookmark_ms;
+};
+
+struct fdb_str_pool {
+    char    *buf;
+    size_t   used;
+    size_t   cap;
+    uint32_t *ht_off;
+    uint32_t *ht_hash;
+    size_t   ht_cap;
+    size_t   ht_used;
+};
+
+static uint32_t fdb_hash_str(const char *s)
+{
+    uint32_t h = 2166136261U;
+    while (*s) {
+        h ^= (uint8_t)*s++;
+        h *= 16777619U;
+    }
+    return h ? h : 1U;
+}
+
+static bool fdb_pool_init(struct fdb_str_pool *p)
+{
+    memset(p, 0, sizeof(*p));
+    p->cap = 65536;
+    p->buf = malloc(p->cap);
+    p->ht_cap = 4096;
+    p->ht_off = calloc(p->ht_cap, sizeof(uint32_t));
+    p->ht_hash = calloc(p->ht_cap, sizeof(uint32_t));
+    if (!p->buf || !p->ht_off || !p->ht_hash) {
+        free(p->buf); free(p->ht_off); free(p->ht_hash);
+        memset(p, 0, sizeof(*p));
+        return false;
+    }
+    p->buf[0] = '\0';
+    p->used = 1;
+    return true;
+}
+
+static void fdb_pool_free(struct fdb_str_pool *p)
+{
+    free(p->buf);
+    free(p->ht_off);
+    free(p->ht_hash);
+    memset(p, 0, sizeof(*p));
+}
+
+static bool fdb_pool_rehash(struct fdb_str_pool *p, size_t new_cap)
+{
+    uint32_t *no = calloc(new_cap, sizeof(uint32_t));
+    uint32_t *nh = calloc(new_cap, sizeof(uint32_t));
+    if (!no || !nh) { free(no); free(nh); return false; }
+    size_t mask = new_cap - 1;
+    for (size_t i = 0; i < p->ht_cap; i++) {
+        if (!p->ht_hash[i]) continue;
+        size_t slot = p->ht_hash[i] & mask;
+        while (nh[slot]) slot = (slot + 1) & mask;
+        nh[slot] = p->ht_hash[i];
+        no[slot] = p->ht_off[i];
+    }
+    free(p->ht_off);
+    free(p->ht_hash);
+    p->ht_off = no;
+    p->ht_hash = nh;
+    p->ht_cap = new_cap;
+    return true;
+}
+
+static uint32_t fdb_pool_intern(struct fdb_str_pool *p, const char *s, bool dedup)
+{
+    if (!s || !s[0]) return 0;
+    size_t len = strlen(s) + 1;
+    uint32_t h = 0;
+    if (dedup) {
+        if ((p->ht_used + 1) * 10 >= p->ht_cap * 7)
+            fdb_pool_rehash(p, p->ht_cap * 2);
+        h = fdb_hash_str(s);
+        size_t mask = p->ht_cap - 1;
+        size_t slot = h & mask;
+        while (p->ht_hash[slot]) {
+            if (p->ht_hash[slot] == h && strcmp(p->buf + p->ht_off[slot], s) == 0)
+                return p->ht_off[slot];
+            slot = (slot + 1) & mask;
+        }
+        if (p->used + len > p->cap) {
+            size_t nc = p->cap * 2;
+            while (nc < p->used + len) nc *= 2;
+            char *nb = realloc(p->buf, nc);
+            if (!nb) return 0;
+            p->buf = nb;
+            p->cap = nc;
+        }
+        uint32_t off = (uint32_t)p->used;
+        memcpy(p->buf + off, s, len);
+        p->used += len;
+        p->ht_hash[slot] = h;
+        p->ht_off[slot] = off;
+        p->ht_used++;
+        return off;
+    }
+    if (p->used + len > p->cap) {
+        size_t nc = p->cap * 2;
+        while (nc < p->used + len) nc *= 2;
+        char *nb = realloc(p->buf, nc);
+        if (!nb) return 0;
+        p->buf = nb;
+        p->cap = nc;
+    }
+    uint32_t off = (uint32_t)p->used;
+    memcpy(p->buf + off, s, len);
+    p->used += len;
+    return off;
+}
+
+static int64_t get_dir_mtime(const char *path)
+{
+    struct stat st;
+    if (stat(path, &st) != 0) return 0;
+    return (int64_t)st.st_mtime;
+}
+
+static bool file_db_save(const struct ipod_db *db)
+{
+    if (!db || db->track_count <= 0) return false;
+    mkdir("/mnt/sdcard/.system", 0755);
+
+    struct fdb_str_pool pool;
+    if (!fdb_pool_init(&pool)) return false;
+
+    struct file_db_track_disk *dtracks = calloc((size_t)db->track_count, sizeof(*dtracks));
+    if (!dtracks) {
+        fdb_pool_free(&pool);
+        return false;
+    }
+
+    for (int i = 0; i < db->track_count; i++) {
+        const struct ipod_track *t = &db->tracks[i];
+        struct file_db_track_disk *d = &dtracks[i];
+        d->track_id         = t->track_id;
+        d->title_off        = fdb_pool_intern(&pool, t->title, false);
+        d->artist_off       = fdb_pool_intern(&pool, t->artist, true);
+        d->album_off        = fdb_pool_intern(&pool, t->album, true);
+        d->genre_off        = fdb_pool_intern(&pool, t->genre, true);
+        d->fs_path_off      = fdb_pool_intern(&pool, t->fs_path, false);
+        d->rb_path_off      = fdb_pool_intern(&pool, t->rb_path, false);
+        d->duration_ms      = t->duration_ms;
+        d->track_num        = t->track_num;
+        d->year             = t->year;
+        d->rating           = t->rating;
+        d->flags            = (t->is_favorite ? 1U : 0U) | (t->is_compilation ? 2U : 0U);
+        d->play_count       = t->play_count;
+        d->last_played_mac  = t->last_played_mac;
+        d->skip_count       = t->skip_count;
+        d->last_skipped_mac = t->last_skipped_mac;
+        d->bookmark_ms      = t->bookmark_ms;
+    }
+
+    struct file_db_header hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic          = FILE_DB_MAGIC;
+    hdr.version        = FILE_DB_VERSION;
+    hdr.track_count    = (uint32_t)db->track_count;
+    hdr.artist_count   = (uint32_t)db->artist_count;
+    hdr.album_count    = (uint32_t)db->album_count;
+    hdr.music_mtime    = get_dir_mtime("/mnt/sdcard/Music");
+    hdr.sdcard_mtime   = get_dir_mtime("/mnt/sdcard");
+    hdr.tracks_offset  = sizeof(hdr);
+    hdr.artists_offset = hdr.tracks_offset + (uint64_t)hdr.track_count * sizeof(struct file_db_track_disk);
+    hdr.albums_offset  = hdr.artists_offset + (uint64_t)hdr.artist_count * sizeof(struct ipod_group);
+    hdr.strings_offset = hdr.albums_offset + (uint64_t)hdr.album_count * sizeof(struct ipod_group);
+    hdr.strings_size   = (uint64_t)pool.used;
+    hdr.total_size     = hdr.strings_offset + hdr.strings_size;
+
+    FILE *f = fopen(FILE_DB_TMP_PATH, "wb");
+    if (!f) {
+        free(dtracks);
+        fdb_pool_free(&pool);
+        return false;
+    }
+
+    bool ok = true;
+    if (fwrite(&hdr, 1, sizeof(hdr), f) != sizeof(hdr)) ok = false;
+    if (ok && hdr.track_count > 0 &&
+        fwrite(dtracks, sizeof(*dtracks), hdr.track_count, f) != hdr.track_count) ok = false;
+    if (ok && hdr.artist_count > 0 &&
+        fwrite(db->artists, sizeof(struct ipod_group), hdr.artist_count, f) != hdr.artist_count) ok = false;
+    if (ok && hdr.album_count > 0 &&
+        fwrite(db->albums, sizeof(struct ipod_group), hdr.album_count, f) != hdr.album_count) ok = false;
+    if (ok && pool.used > 0 &&
+        fwrite(pool.buf, 1, pool.used, f) != pool.used) ok = false;
+    if (ok && fflush(f) != 0) ok = false;
+    if (ok) fsync(fileno(f));
+    fclose(f);
+
+    free(dtracks);
+    fdb_pool_free(&pool);
+
+    if (!ok) {
+        unlink(FILE_DB_TMP_PATH);
+        return false;
+    }
+    if (rename(FILE_DB_TMP_PATH, FILE_DB_PATH) != 0) {
+        unlink(FILE_DB_TMP_PATH);
+        return false;
+    }
+    return true;
+}
+
+static const char *fdb_str_at(const char *pool, uint64_t pool_sz, uint32_t off)
+{
+    if (!pool || off >= pool_sz) return "";
+    return pool + off;
+}
+
+static bool file_db_load_mmap(struct ipod_db *db, bool check_mtime)
+{
+    int fd = open(FILE_DB_PATH, O_RDONLY);
+    if (fd < 0) return false;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < (off_t)sizeof(struct file_db_header)) {
+        close(fd);
+        return false;
+    }
+    size_t fsz = (size_t)st.st_size;
+    void *base = mmap(NULL, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (base == MAP_FAILED) return false;
+
+    const struct file_db_header *hdr = (const struct file_db_header *)base;
+    if (hdr->magic != FILE_DB_MAGIC || hdr->version != FILE_DB_VERSION ||
+        hdr->total_size != (uint64_t)fsz ||
+        hdr->track_count == 0 || hdr->track_count > DB_MAX_TRACKS ||
+        hdr->artist_count > DB_MAX_GROUPS || hdr->album_count > DB_MAX_GROUPS ||
+        hdr->strings_size == 0 ||
+        hdr->tracks_offset + (uint64_t)hdr->track_count * sizeof(struct file_db_track_disk) > hdr->total_size ||
+        hdr->artists_offset + (uint64_t)hdr->artist_count * sizeof(struct ipod_group) > hdr->total_size ||
+        hdr->albums_offset + (uint64_t)hdr->album_count * sizeof(struct ipod_group) > hdr->total_size ||
+        hdr->strings_offset + hdr->strings_size > hdr->total_size) {
+        munmap(base, fsz);
+        return false;
+    }
+
+    const char *str_pool = (const char *)base + hdr->strings_offset;
+    if (str_pool[hdr->strings_size - 1] != '\0') {
+        munmap(base, fsz);
+        return false;
+    }
+
+    if (check_mtime) {
+        int64_t cur_music = get_dir_mtime("/mnt/sdcard/Music");
+        if (cur_music != hdr->music_mtime) {
+            munmap(base, fsz);
+            return false;
+        }
+    }
+
+    struct ipod_track *tracks = calloc((size_t)hdr->track_count, sizeof(struct ipod_track));
+    if (!tracks) {
+        munmap(base, fsz);
+        return false;
+    }
+
+    const struct file_db_track_disk *dtracks =
+        (const struct file_db_track_disk *)((const uint8_t *)base + hdr->tracks_offset);
+    for (uint32_t i = 0; i < hdr->track_count; i++) {
+        const struct file_db_track_disk *d = &dtracks[i];
+        struct ipod_track *t = &tracks[i];
+        t->track_id         = d->track_id;
+        t->title            = fdb_str_at(str_pool, hdr->strings_size, d->title_off);
+        t->artist           = fdb_str_at(str_pool, hdr->strings_size, d->artist_off);
+        t->album            = fdb_str_at(str_pool, hdr->strings_size, d->album_off);
+        t->genre            = fdb_str_at(str_pool, hdr->strings_size, d->genre_off);
+        t->fs_path          = fdb_str_at(str_pool, hdr->strings_size, d->fs_path_off);
+        t->rb_path          = fdb_str_at(str_pool, hdr->strings_size, d->rb_path_off);
+        t->duration_ms      = d->duration_ms;
+        t->track_num        = d->track_num;
+        t->year             = d->year;
+        t->rating           = d->rating;
+        t->is_favorite      = (d->flags & 1U) != 0;
+        t->is_compilation   = (d->flags & 2U) != 0;
+        t->play_count       = d->play_count;
+        t->last_played_mac  = d->last_played_mac;
+        t->skip_count       = d->skip_count;
+        t->last_skipped_mac = d->last_skipped_mac;
+        t->bookmark_ms      = d->bookmark_ms;
+    }
+
+    ipod_db_free(db);
+    db->tracks         = tracks;
+    db->track_count    = (int)hdr->track_count;
+    db->track_cap      = (int)hdr->track_count;
+    db->artists        = hdr->artist_count ? (struct ipod_group *)((uint8_t *)base + hdr->artists_offset) : NULL;
+    db->artist_count   = (int)hdr->artist_count;
+    db->albums         = hdr->album_count ? (struct ipod_group *)((uint8_t *)base + hdr->albums_offset) : NULL;
+    db->album_count    = (int)hdr->album_count;
+    db->mmap_base      = base;
+    db->mmap_size      = fsz;
+    db->groups_mmapped = true;
+    db->from_itunesdb  = false;
+    return true;
+}
+
+bool ipod_db_load_ex(struct ipod_db *db, bool use_ipod_db, bool force_rescan, ipod_db_progress_cb cb, void *user)
 {
     ipod_db_free(db);
-    if (!ensure_track_cap(db, 2048)) return false;
-
-    struct scan_ctx sctx = { .cb = cb, .user = user, .dirs_scanned = 0, .cancelled = false };
 
     if (!use_ipod_db) {
+        if (!force_rescan && file_db_load_mmap(db, true))
+            return true;
+        if (!ensure_track_cap(db, 2048)) return false;
+        struct scan_ctx sctx = { .cb = cb, .user = user, .dirs_scanned = 0, .cancelled = false };
         scan_dir_mp3(db, "/mnt/sdcard/Music", 0, false, &sctx);
         if (!sctx.cancelled)
             scan_dir_mp3(db, "/mnt/sdcard", 0, true, &sctx);
         if (db->track_count > 1)
             qsort(db->tracks, (size_t)db->track_count, sizeof(struct ipod_track), cmp_track);
         build_groups(db);
+        if (!sctx.cancelled && db->track_count > 0 && file_db_save(db)) {
+            /* Reload via read-only mmap so heap string slabs & group copies are freed immediately */
+            file_db_load_mmap(db, false);
+        }
         return db->track_count > 0;
     }
+
+    if (cb) cb(0, 0, "iTunesDB", user);
+    if (!ensure_track_cap(db, 2048)) return false;
 
     const char *db_paths[] = {
         "/mnt/sdcard/iPod_Control/iTunes/iTunesDB",
@@ -1311,13 +1765,25 @@ bool ipod_db_load(struct ipod_db *db, bool use_ipod_db, ipod_db_progress_cb cb, 
     }
 
     if (db->track_count == 0) {
+        if (!force_rescan && file_db_load_mmap(db, true))
+            return true;
+        struct scan_ctx sctx = { .cb = cb, .user = user, .dirs_scanned = 0, .cancelled = false };
         scan_dir_mp3(db, "/mnt/sdcard/iPod_Control/Music", 0, false, &sctx);
         if (!sctx.cancelled)
             scan_dir_mp3(db, "/mnt/sdcard/Music", 0, false, &sctx);
         if (db->track_count > 1)
             qsort(db->tracks, (size_t)db->track_count, sizeof(struct ipod_track), cmp_track);
+        build_groups(db);
+        if (!sctx.cancelled && db->track_count > 0 && file_db_save(db))
+            file_db_load_mmap(db, false);
+        return db->track_count > 0;
     }
 
     build_groups(db);
     return db->track_count > 0;
+}
+
+bool ipod_db_load(struct ipod_db *db, bool use_ipod_db, ipod_db_progress_cb cb, void *user)
+{
+    return ipod_db_load_ex(db, use_ipod_db, false, cb, user);
 }
