@@ -1545,13 +1545,23 @@ static void capture_pre_sleep_baseline(void)
 
 static uint64_t g_screen_off_entered_ms = 0;
 
+static uint64_t boot_now_ms(void)
+{
+    struct timespec ts;
+#ifdef CLOCK_BOOTTIME
+    if (clock_gettime(CLOCK_BOOTTIME, &ts) == 0)
+        return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000ULL);
+#endif
+    return now_ms();
+}
+
 static void enter_screen_off(void)
 {
     if (g_screen_off) return;
     y1_mod_publish_int("sleep.enter", "sleeping", 1);
     save_resume_state();
     g_screen_off = true;
-    g_screen_off_entered_ms = now_ms();
+    g_screen_off_entered_ms = boot_now_ms();
     g_sel_held = false;
     g_sel_long_fired = false;
 
@@ -1561,7 +1571,7 @@ static void enter_screen_off(void)
         struct y1_input_event fl;
         while (y1_input_poll(&fl, 0) > 0) {}
     }
-    g_screen_off_entered_ms = now_ms();
+    g_screen_off_entered_ms = boot_now_ms();
 
     struct player_status st;
     player_get_status(&st);
@@ -6497,8 +6507,17 @@ int main(void)
                         }
                         g_menu_last_ms = now;
                     }
-                    if (g_hold_active)
+                    if (g_hold_active) {
+                        if (ev.button == Y1_BTN_SELECT &&
+                            (boot_now_ms() - g_screen_off_entered_ms) >= 400ULL) {
+                            player_get_status(&st);
+                            exit_screen_off(&st);
+                            if (ev.value != 0)
+                                g_wake_swallow_select = true;
+                            dirty = true;
+                        }
                         continue;
+                    }
                     if (g_screen_off_media_keys && ev.value == 1) {
                         if (ev.button == Y1_BTN_PLAY) {
                             trigger_play_pause();
@@ -6513,12 +6532,13 @@ int main(void)
                             continue;
                         }
                     }
-                    if (ev.button != Y1_BTN_NONE && ev.value == 1 &&
+                    if (ev.button != Y1_BTN_NONE &&
+                        (ev.value == 1 || ev.button == Y1_BTN_SELECT) &&
                         ev.button != Y1_BTN_SCROLL_FWD && ev.button != Y1_BTN_SCROLL_BACK &&
-                        (now_ms() - g_screen_off_entered_ms) >= 400ULL) {
+                        (boot_now_ms() - g_screen_off_entered_ms) >= 400ULL) {
                         player_get_status(&st);
                         exit_screen_off(&st);
-                        if (ev.button == Y1_BTN_SELECT)
+                        if (ev.button == Y1_BTN_SELECT && ev.value != 0)
                             g_wake_swallow_select = true;
                         dirty = false;
                     }
@@ -6621,12 +6641,12 @@ int main(void)
                         woke_btn = Y1_BTN_SELECT;
                     }
                 }
-                if (woke && !g_hold_active) {
+                if (woke && (!g_hold_active || woke_btn == Y1_BTN_SELECT)) {
                     player_get_status(&st);
                     exit_screen_off(&st);
                     if (woke_btn == Y1_BTN_SELECT)
                         g_wake_swallow_select = true;
-                    dirty = false;
+                    dirty = g_hold_active;
                 }
             } else {
                 g_sleep_prev_wake_irqs = y1_input_read_wake_irq_count();
