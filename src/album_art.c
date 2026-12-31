@@ -373,6 +373,23 @@ static bool try_folder_cover(const char *mp3_path, struct art_bitmap *out)
     return false;
 }
 
+bool album_art_is_cached_for_track(const struct ipod_track *tr)
+{
+    if (!tr || !tr->fs_path[0]) return true;
+    char key[256];
+    if (tr->rb_path[0])
+        snprintf(key, sizeof(key), "ipod:%s", tr->rb_path);
+    else if (tr->album[0])
+        snprintf(key, sizeof(key), "%s::%s", tr->artist, tr->album);
+    else
+        snprintf(key, sizeof(key), "%s", tr->fs_path);
+    for (int i = 0; i < ART_CACHE_SIZE; i++) {
+        if (g_cache[i].valid && strcmp(g_cache[i].key, key) == 0)
+            return true;
+    }
+    return false;
+}
+
 const struct art_bitmap *album_art_get_cached_for_track(const struct ipod_track *tr)
 {
     if (!tr || !tr->fs_path[0]) return NULL;

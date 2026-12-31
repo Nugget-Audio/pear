@@ -20,6 +20,7 @@ void album_art_shutdown(void);
  */
 const struct art_bitmap *album_art_get_for_track(const struct ipod_track *tr);
 const struct art_bitmap *album_art_get_cached_for_track(const struct ipod_track *tr);
+bool album_art_is_cached_for_track(const struct ipod_track *tr);
 const struct art_bitmap *album_art_get_for_file(const char *path, uint32_t generation);
 
 #endif /* MEUI_ALBUM_ART_H */

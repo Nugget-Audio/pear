@@ -7,15 +7,15 @@ cd "$SCRIPT_DIR"
 # Auto-detect NUGGET_DIR if not set
 if [ -z "${NUGGET_DIR:-}" ]; then
     for cand in "../!nugget/main" "../nugget/main" "../nugget" "../../nugget/main"; do
-        if [ -f "$cand/liby1/include/liby1.h" ]; then
+        if [ -f "$cand/innilib/include/innilib.h" ]; then
             NUGGET_DIR="$cand"
             break
         fi
     done
 fi
 
-if [ -z "${NUGGET_DIR:-}" ] || [ ! -f "$NUGGET_DIR/liby1/include/liby1.h" ]; then
-    echo "Error: Could not find Nugget (liby1). Set NUGGET_DIR=/path/to/nugget/main" >&2
+if [ -z "${NUGGET_DIR:-}" ] || [ ! -f "$NUGGET_DIR/innilib/include/innilib.h" ]; then
+    echo "Error: Could not find Nugget (innilib). Set NUGGET_DIR=/path/to/nugget/main" >&2
     exit 1
 fi
 
