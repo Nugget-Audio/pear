@@ -13,7 +13,7 @@
 #include <sys/vfs.h>
 #include <pthread.h>
 #include <unistd.h>
-#include "liby1.h"
+#include "innilib.h"
 #include "pear_click_data.h"
 
 static bool g_pear_ko = false;
@@ -481,7 +481,7 @@ static void *pear_click_worker(void *arg)
 
         bool en = false;
         int vol = 0;
-        y1_sfx_get_config(&en, &vol);
+        inni_sfx_get_config(&en, &vol);
         if (!en || vol <= 0) continue;
 
         for (int i = 0; i < PEAR_CLICK_SAMPLES; i++) {
@@ -492,8 +492,8 @@ static void *pear_click_worker(void *arg)
         }
 
         bool opened_here = false;
-        if (!y1_audio_is_open()) {
-            if (y1_audio_open(48000) < 0) continue;
+        if (!inni_audio_is_open()) {
+            if (inni_audio_open(48000) < 0) continue;
             opened_here = true;
         }
         size_t total_bytes = sizeof(scaled);
@@ -501,13 +501,13 @@ static void *pear_click_worker(void *arg)
         while (off < total_bytes) {
             size_t chunk = total_bytes - off;
             if (chunk > 4096) chunk = 4096;
-            ssize_t w = y1_audio_write_pcm((const uint8_t *)scaled + off, chunk);
+            ssize_t w = inni_audio_write_pcm((const uint8_t *)scaled + off, chunk);
             if (w <= 0) break;
             off += (size_t)w;
         }
         if (opened_here) {
             usleep(35000);
-            y1_audio_close();
+            inni_audio_close();
         }
     }
     return NULL;
@@ -517,11 +517,11 @@ void pear_play_click(void)
 {
     bool en = false;
     int vol = 0;
-    y1_sfx_get_config(&en, &vol);
+    inni_sfx_get_config(&en, &vol);
     if (!en || vol <= 0) return;
 
     /* If music is playing (audio device open), mix click directly into the PCM stream -> ZERO stutter! */
-    if (y1_audio_is_open()) {
+    if (inni_audio_is_open()) {
         player_mix_click(k_pear_ipod_click_pcm, PEAR_CLICK_SAMPLES, vol);
         return;
     }
