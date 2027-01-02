@@ -1445,7 +1445,6 @@ static bool db_scan_progress_cb(int tracks_found, int dirs_scanned, const char *
     int cw = UI_W - 40, ch = 220;
     int cx = 20, cy = 84;
     gfx_fill_round_rect(cx, cy, cw, ch, 34, COL_SURFACE);
-    gfx_stroke_round_rect(cx, cy, cw, ch, 34, 2, COL_BORDER_HI);
 
     char msg[96];
     snprintf(msg, sizeof(msg),
@@ -2573,10 +2572,8 @@ static void render_coverflow(const struct player_status *st, int ox)
                 for (int py = 0; py < 64; py++) {
                     int v = 232 - (py * 30) / 63;
                     uint16_t c = (uint16_t)(((v >> 3) << 11) | ((v >> 2) << 5) | (v >> 3));
-                    for (int px = 0; px < 64; px++) {
-                        bool edge = (px == 0 || px == 63 || py == 0 || py == 63);
-                        s_cf_ph[py * 64 + px] = edge ? 0xBDF7U : c;
-                    }
+                    for (int px = 0; px < 64; px++)
+                        s_cf_ph[py * 64 + px] = c;
                 }
                 s_cf_ph_init = true;
             }
@@ -5903,9 +5900,28 @@ static void handle_non_select_button(uint32_t btn, int ev_value)
         static uint64_t s_abc_ignore_until_ms = 0;
         if (!g_abc_active || !same_dir) s_abc_div = 0;
         int abc_thresh = 12;
-        if (screen_is_abc_sortable(g_screen) && total >= 20 &&
+        bool want_abc = screen_is_abc_sortable(g_screen) && total >= 20 &&
             (g_abc_active ||
-             (smooth ? fast_by_velocity : g_scroll_fast_streak >= abc_thresh))) {
+             (smooth ? fast_by_velocity : g_scroll_fast_streak >= abc_thresh));
+        if (want_abc && !g_abc_active) {
+            int step = (total > 64) ? (total / 64) : 1;
+            int prev = -1, transitions = 0, inversions = 0, distinct = 0;
+            char tmp_l[8];
+            for (int i = 0; i < total; i += step) {
+                int b = meui_abc_bucket(list_item_sort_name(i), tmp_l, sizeof(tmp_l));
+                if (prev >= 0 && b != prev) {
+                    transitions++;
+                    if (b < prev) inversions++;
+                    else distinct++;
+                } else if (prev < 0) {
+                    distinct = 1;
+                }
+                prev = b;
+            }
+            if (distinct < 3 || (inversions > 1 && inversions * 10 > transitions))
+                want_abc = false;
+        }
+        if (want_abc) {
             bool was_active = g_abc_active;
             g_abc_active = true;
             g_abc_until_ms = tnow + 800;
